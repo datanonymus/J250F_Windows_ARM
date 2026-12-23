@@ -83,11 +83,36 @@ int wcnss_dma_initialize(struct wcnss_dma_engine *e,const struct wcnss_dma_ops *
     if(cursor!=WCNSS_DMA_BYTES)return -1;
     e->initialized=1;return 0;
 }
+unsigned wcnss_dma_rx_free_count(const struct wcnss_dma_engine *e, unsigned ring_index)
+{
+    if(!e||!e->initialized||ring_index>1)return 0;
+    unsigned free_count=0;
+    const volatile struct wcnss_dxe_descriptor *d=e->rx[ring_index].descriptors;
+    if(!d)return 0;
+    for(unsigned i=0;i<WCNSS_DMA_SLOTS;++i)
+        if(d[i].control&1u)++free_count;
+    return free_count;
+}
 int wcnss_dma_start(struct wcnss_dma_engine *e)
 {
     if(!e||!e->initialized||e->owned||e->started||e->failed||!e->quiescent)return -1;
-    /* Do not reset another owner or active firmware logging channel. */
-    if(!inactive(e,ALL_CHANNELS))return -1;
+    /* Do not reset another owner or active firmware logging channel. If only
+     * our CHANNELS (0x1b) bits are left active, pulse CCU DXE reset once. */
+    if(!inactive(e,ALL_CHANNELS)) {
+        uint32_t en=reg_read(e,CHANNEL_ENABLED);
+        if(en==UINT32_MAX || (en&~CHANNELS))return -1;
+        uint32_t r=e->ops.read(e->ops.context,CCU_RESET);
+        if(r==UINT32_MAX)return -1;
+        e->ops.write(e->ops.context,CCU_RESET,r|4u);
+        barrier(e);
+        (void)e->ops.delay_ms(e->ops.context,2);
+        e->ops.write(e->ops.context,CCU_RESET,r&~4u);
+        barrier(e);
+        reg_write(e,INTERRUPT_MASK,0);
+        reg_write(e,CSR,0);
+        barrier(e);
+        if(!inactive(e,ALL_CHANNELS))return -1;
+    }
     uint32_t reset=e->ops.read(e->ops.context,CCU_RESET);
     if(reset==UINT32_MAX)return -1;
     e->owned=1;e->quiescent=0;
@@ -135,11 +160,24 @@ int wcnss_dma_send(struct wcnss_dma_engine *e,int high,const uint8_t bd[48],
     if(e->occupied[high][slot])return -1;
     uint8_t *dst=e->tx_buffers[high]+slot*WCNSS_DMA_STRIDE;
     uint64_t address=e->tx_address[high]+slot*WCNSS_DMA_STRIDE;
-    volatile uint8_t *dma = dst;
-    for (size_t i = 0; i < 48; ++i)
-        dma[i] = bd[i];
-    for (size_t i = 0; i < bytes; ++i)
-        dma[48 + i] = frame[i];
+    /* ARMv7 (Win RT 8.1): the common buffer is uncached; use naturally aligned
+     * 32-bit accesses (LDRD/STRD on 64-bit volatiles is not guaranteed on Device memory). */
+    volatile uint32_t *dma32 = (volatile uint32_t *)dst;
+    for (size_t i = 0; i < 12; ++i) {
+        uint32_t tmp;
+        memcpy(&tmp, bd + i * 4, 4);
+        dma32[i] = tmp;
+    }
+    volatile uint32_t *frame32 = dma32 + 12;
+    size_t dwords = bytes / 4;
+    for (size_t i = 0; i < dwords; ++i) {
+        uint32_t tmp;
+        memcpy(&tmp, frame + i * 4, 4);
+        frame32[i] = tmp;
+    }
+    volatile uint8_t *tail_dst = dst + 48 + dwords * 4;
+    for (size_t i = dwords * 4; i < bytes; ++i)
+        tail_dst[i - dwords * 4] = frame[i];
     e->token[high][slot]=token;e->occupied[high][slot]=1;
     int rc=wcnss_tx_queue(r,address,48,address+48,(uint32_t)bytes,barrier,e);
     if(rc) {e->occupied[high][slot]=0;return rc;}
@@ -149,6 +187,7 @@ int wcnss_dma_send(struct wcnss_dma_engine *e,int high,const uint8_t bd[48],
 int wcnss_dma_poll(struct wcnss_dma_engine *e)
 {
     if(!e||!e->started||e->failed)return -1;
+    e->last_poll_activity = 0;
     uint32_t errors=reg_read(e,CHANNEL_ERROR);
     if (errors == UINT32_MAX || (errors & CHANNELS)) {
         e->error_mask = errors;
@@ -171,6 +210,7 @@ int wcnss_dma_poll(struct wcnss_dma_engine *e)
         if(!e->occupied[i][slot])goto fail;
         uintptr_t token=e->token[i][slot];
         e->occupied[i][slot]=0;e->token[i][slot]=0;
+        ++e->last_poll_activity;
         e->ops.complete(e->ops.context,token,0);
     }
     for(unsigned i=0;i<2;++i) {
@@ -181,12 +221,32 @@ int wcnss_dma_poll(struct wcnss_dma_engine *e)
             if(rc==-2)goto fail;
             if(!rc)break;
             ++harvested;
+            ++e->last_poll_activity;
             if(rc>0)e->ops.receive(e->ops.context,
                 e->rx[i].buffers+e->rx[i].next*e->rx[i].stride,e->rx[i].stride,&mpdu);
             else if(e->dropped_rx!=UINT32_MAX)++e->dropped_rx;
             if(wcnss_rx_release(&e->rx[i],barrier,e))goto fail;
         }
-        if(harvested) {barrier(e);reg_write(e,ENABLE,1u<<channels[i]);}
+        if(harvested) {
+            uint32_t bit=1u<<channels[i];
+            reg_write(e,ED_CLEAR,bit);
+            reg_write(e,DONE_CLEAR,bit);
+            reg_write(e,INTERRUPT_CLEAR,bit);
+            barrier(e);
+            reg_write(e,ENABLE,bit);
+        } else if(!(reg_read(e,channel_base(channels[i])+4)&1u)) {
+            const volatile struct wcnss_dxe_descriptor *next_d=
+                &e->rx[i].descriptors[e->rx[i].next];
+            if(next_d->control&1u) {
+                uint32_t bit=1u<<channels[i];
+                reg_write(e,ED_CLEAR,bit);
+                reg_write(e,DONE_CLEAR,bit);
+                reg_write(e,INTERRUPT_CLEAR,bit);
+                barrier(e);
+                reg_write(e,ENABLE,bit);
+                ++e->rx_rekick;
+            }
+        }
     }
     return 0;
 fail:
@@ -197,17 +257,70 @@ int wcnss_dma_stop(struct wcnss_dma_engine *e,uint32_t timeout_ms)
     if(!e||!e->initialized)return -1;
     if(!e->owned)return e->quiescent?0:-1;
     if(!timeout_ms||timeout_ms>2000)timeout_ms=2000;
+    uint32_t wait_ms=timeout_ms>500?500:timeout_ms;
     e->started=0;
-    reg_write(e,INTERRUPT_MASK,0);reg_write(e,STOP,CHANNELS);barrier(e);
+    e->stop_forced_reset=0;
+    e->stop_pre_ch_en=reg_read(e,CHANNEL_ENABLED);
+    e->stop_pre_csr=reg_read(e,CSR);
+    for(unsigned i=0;i<4;++i)
+        e->stop_pre_st[i]=reg_read(e,channel_base(channels[i])+4);
+    reg_write(e,INTERRUPT_MASK,0);
+    reg_write(e,STOP,CHANNELS);
+    for(unsigned i=0;i<4;++i) {
+        uint32_t base=channel_base(channels[i]);
+        uint32_t ctrl=reg_read(e,base);
+        if(ctrl!=UINT32_MAX)reg_write(e,base,ctrl&~1u);
+    }
+    barrier(e);
     uint64_t start=e->ops.now_ms(e->ops.context);
-    /* Iteration cap also protects against a broken/nonadvancing clock. */
-    for(unsigned n=0;n<=timeout_ms;++n) {
-        if(inactive(e,CHANNELS)) {
-            uint32_t csr=reg_read(e,CSR);
-            if(csr==UINT32_MAX)break;
+    int stopped=0;
+    /* Phase 1: polite per-channel stop up to wait_ms (<= 500 ms). */
+    for(unsigned n=0;n<=wait_ms;++n) {
+        if(inactive(e,CHANNELS)) {stopped=1;break;}
+        uint64_t now=e->ops.now_ms(e->ops.context);
+        if(now<start||now-start>=wait_ms||e->ops.delay_ms(e->ops.context,1))break;
+    }
+    /* Phase 2: disable global CSR enable bit and wait up to 200 ms. */
+    if(!stopped) {
+        uint32_t csr=reg_read(e,CSR);
+        if(csr!=UINT32_MAX) {
+            reg_write(e,CSR,csr&~1u);
+            barrier(e);
+        }
+        uint64_t p2=e->ops.now_ms(e->ops.context);
+        for(unsigned n=0;n<=200;++n) {
+            if(inactive(e,CHANNELS)) {stopped=1;break;}
+            uint64_t now=e->ops.now_ms(e->ops.context);
+            if(now<p2||now-p2>=200||e->ops.delay_ms(e->ops.context,1))break;
+        }
+    }
+    /* Phase 3: hardware CCU DXE reset pulse if channels remain stuck. */
+    if(!stopped) {
+        uint32_t r=e->ops.read(e->ops.context,CCU_RESET);
+        if(r!=UINT32_MAX) {
+            e->ops.write(e->ops.context,CCU_RESET,r|4u);
+            barrier(e);
+            (void)e->ops.delay_ms(e->ops.context,2);
+            e->ops.write(e->ops.context,CCU_RESET,r&~4u);
+            barrier(e);
+            reg_write(e,INTERRUPT_MASK,0);
+            reg_write(e,CSR,0);
+            barrier(e);
+            e->stop_forced_reset=1;
+            stopped=inactive(e,CHANNELS);
+        }
+    }
+    if(stopped) {
+        uint32_t csr=reg_read(e,CSR);
+        if(csr!=UINT32_MAX&&(csr&1u)) {
             reg_write(e,CSR,csr&~1u);barrier(e);
             csr=reg_read(e,CSR);
-            if(csr==UINT32_MAX||(csr&1u)||!inactive(e,CHANNELS))break;
+        }
+        e->stop_post_ch_en=reg_read(e,CHANNEL_ENABLED);
+        e->stop_post_csr=csr;
+        for(unsigned i=0;i<4;++i)
+            e->stop_post_st[i]=reg_read(e,channel_base(channels[i])+4);
+        if(csr!=UINT32_MAX&&!(csr&1u)&&inactive(e,CHANNELS)) {
             barrier(e);e->quiescent=1;e->owned=0;e->failed=1;
             for(unsigned i=0;i<2;++i)for(unsigned s=0;s<WCNSS_DMA_SLOTS;++s)
                 if(e->occupied[i][s]) {
@@ -217,8 +330,11 @@ int wcnss_dma_stop(struct wcnss_dma_engine *e,uint32_t timeout_ms)
                 }
             return 0;
         }
-        uint64_t now=e->ops.now_ms(e->ops.context);
-        if(now<start||now-start>=timeout_ms||e->ops.delay_ms(e->ops.context,1))break;
+    } else {
+        e->stop_post_ch_en=reg_read(e,CHANNEL_ENABLED);
+        e->stop_post_csr=reg_read(e,CSR);
+        for(unsigned i=0;i<4;++i)
+            e->stop_post_st[i]=reg_read(e,channel_base(channels[i])+4);
     }
     e->failed=1;e->quiescent=0;return -1;
 }

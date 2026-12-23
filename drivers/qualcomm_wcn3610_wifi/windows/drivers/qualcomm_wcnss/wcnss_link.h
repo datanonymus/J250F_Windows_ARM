@@ -3,6 +3,7 @@
 #define J250F_WCNSS_LINK_H
 #include "wcnss_smd.h"
 /* Version-only laboratory handoff contract, separate from JNW3 trial report. */
+/* Rev-7 handoff address on J250F (Mu-J250F build-272 SSDT); miniport.c falls back to ACPI _CRS discovery. */
 #define J250F_REPORT_PHYS 0xD9000000u
 #define J250F_REPORT_MAGIC 0x33574E4Au
 #define J250F_LIVE_REV 6u

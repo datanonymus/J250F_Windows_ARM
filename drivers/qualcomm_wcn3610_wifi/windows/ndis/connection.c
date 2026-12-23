@@ -12,6 +12,8 @@ static void JoinParameters(JW_ADAPTER *a,const struct wcnss_bss_entry *b,
         join->association_ies=a->AssociationIes;join->association_ies_length=a->AssociationIeLength;
     }
     join->timeout_ms=8500;
+    join->disable_ht=a->Enable11n?0u:1u;
+    join->disable_ampdu=a->EnableAmpdu?0u:1u;
 }
 
 static BOOLEAN JwCandidateCompatible(JW_ADAPTER *a,const struct wcnss_bss_entry *b)
@@ -41,7 +43,7 @@ static const struct wcnss_bss_entry *Candidate(JW_ADAPTER *a,const UCHAR *requir
     for(size_t i=0;i<c->count;++i){
         const struct wcnss_bss_entry *e=&c->entries[i];
         if((required&&!JwMacEqual(required,e->info.bssid))||
-           e->host_timestamp_ms>now||now-e->host_timestamp_ms>5000)continue;
+           e->host_timestamp_ms>now||now-e->host_timestamp_ms>30000)continue;
         if(e->info.channel<1||e->info.channel>11||!(e->info.capability&1)||
            e->info.ssid_length!=a->DesiredSsid.uSSIDLength||
            RtlCompareMemory(e->info.ssid,a->DesiredSsid.ucSSID,e->info.ssid_length)!=e->info.ssid_length||
@@ -78,11 +80,15 @@ static void AssociationComplete(JW_ADAPTER *a,DOT11_ASSOC_STATUS status)
         RtlCopyMemory(buffer+used+12,a->CurrentBss.ies,a->CurrentBss.info.ie_length);used+=p.uBeaconSize;
     }
     if(status==DOT11_ASSOC_STATUS_SUCCESS){
+        phy=a->ActivePhyId;
         p.AuthAlgo=a->Authentication;p.UnicastCipher=a->UnicastCipher;p.MulticastCipher=a->MulticastCipher;
         used=(used+3)&~3u;p.uActivePhyListOffset=used;p.uActivePhyListSize=sizeof(phy);
         RtlCopyMemory(buffer+used,&phy,sizeof(phy));used+=sizeof(phy);
         p.bPortAuthorized=a->Authentication==DOT11_AUTH_ALGO_80211_OPEN;
         p.DSInfo=DOT11_DS_UNKNOWN;
+        /* Explicit 802.11w / MFP fields (disabled; low 32 bits = 0). */
+        p.MulticastMgmtCipher=DOT11_CIPHER_ALGO_NONE;
+        p.uAssocComebackTime=0;
     }
     RtlCopyMemory(buffer,&p,sizeof(p));
     JwIndicate(a,NDIS_STATUS_DOT11_ASSOCIATION_COMPLETION,buffer,used,NULL);
@@ -110,7 +116,7 @@ void JwRunConnect(JW_ADAPTER *a)
     candidate=Candidate(a,NULL);
     if(!candidate){
         static const UCHAR channels[11]={1,2,3,4,5,6,7,8,9,10,11};
-        struct wcnss_radio_scan scan={channels,11,120,3500};
+        struct wcnss_radio_scan scan={channels,11,150,4000};
         /* Connect requests do not require a preceding explicit scan. This
          * implicit scan belongs to this connection, so has no SCAN_CONFIRM. */
         rc=wcnss_radio_scan(a->Radio,&scan);
@@ -155,14 +161,56 @@ void JwRunConnect(JW_ADAPTER *a)
     if(rc==RADIO_OK){
         /* Polling during join may update/evict cache entries. Use our owned
          * snapshot after radio access, never the borrowed candidate pointer. */
+        UCHAR maxRate = 0;
+        for (ULONG ri = 0; ri < a->Association.rate_count && ri < 12; ++ri) {
+            UCHAR rv = (UCHAR)(a->Association.rates[ri] & 0x7Fu);
+            if (rv > maxRate) maxRate = rv;
+        }
+        a->HtEnabled = a->Association.ht_enabled != 0;
+        a->WmmEnabled = a->Association.wmm_enabled != 0;
+        a->ShortGi20 = a->Association.short_gi20 != 0;
+        a->ActivePhyId = a->HtEnabled ? 1u : 0u;
+        a->CurrentPhyId = a->ActivePhyId;
+        if (a->HtEnabled) a->LinkSpeedBps = a->ShortGi20 ? 72200000ULL : 65000000ULL;
+        else if (maxRate >= 24) a->LinkSpeedBps = 54000000ULL;
+        else a->LinkSpeedBps = 11000000ULL;
         a->Connected=TRUE;RtlCopyMemory(a->Bssid,a->CurrentBss.info.bssid,6);
-        a->AssociationTime=JwNowMs(a);a->LastQualityTime=0;a->HaveRssi=a->CurrentBss.signal_valid;
+        a->AssociationTime=JwNowMs(a);a->LastQualityTime=0;a->LastReportedQuality=0xFF;
+        a->HaveRssi=a->CurrentBss.signal_valid;
         a->LastRssi=a->CurrentBss.rssi;status=DOT11_ASSOC_STATUS_SUCCESS;
         RtlZeroMemory(a->Reassembly,sizeof(a->Reassembly));
     }else if(rc==RADIO_CANCELLED)status=DOT11_ASSOC_STATUS_CANCELLED;
     else if(a->Association.status_code&&a->Association.status_code!=0xffff)status=DOT11_ASSOC_STATUS_ASSOCIATION_RESPONSE|a->Association.status_code;
     else if(rc==RADIO_TIMEOUT)status=DOT11_ASSOC_STATUS_UNREACHABLE;
     else status=DOT11_ASSOC_STATUS_FAILURE;
+    {
+        struct wcnss_radio_diag d;
+        char rateBuf[96];
+        ULONG rpos = 0;
+        UCHAR maxRate = 0;
+        const char *phyName = "11g";
+        rateBuf[0] = '\0';
+        for (ULONG ri = 0; ri < a->Association.rate_count && ri < 12 && rpos + 8 < sizeof(rateBuf); ++ri) {
+            UCHAR rv = (UCHAR)(a->Association.rates[ri] & 0x7Fu);
+            if (rv > maxRate) maxRate = rv;
+            if (ri) rateBuf[rpos++] = ',';
+            UCHAR whole = (UCHAR)(rv / 2u);
+            if (whole >= 10) rateBuf[rpos++] = (char)('0' + (whole / 10));
+            rateBuf[rpos++] = (char)('0' + (whole % 10));
+            if (rv & 1u) { rateBuf[rpos++] = '.'; rateBuf[rpos++] = '5'; }
+            rateBuf[rpos] = '\0';
+        }
+        if (a->HtEnabled) phyName = "11n";
+        else if (maxRate && maxRate <= 22) phyName = "11b";
+        wcnss_radio_get_diag(a->Radio, &d);
+        JwLogf("JOIN bssid=%02x:%02x:%02x:%02x:%02x:%02x ch=%u candRssi=%d rc=%d phase=%u sc=%u fw=%u en11n=%u phy=%s ht=%u wmm=%u sgi20=%u mcs=0x%02x rates=[%s]",
+            a->CurrentBss.info.bssid[0], a->CurrentBss.info.bssid[1], a->CurrentBss.info.bssid[2],
+            a->CurrentBss.info.bssid[3], a->CurrentBss.info.bssid[4], a->CurrentBss.info.bssid[5],
+            (ULONG)a->CurrentBss.info.channel, (int)a->CurrentBss.rssi, rc,
+            a->Report[249], (ULONG)a->Association.status_code, d.fw_status,
+            (ULONG)a->Enable11n, phyName, (ULONG)a->HtEnabled, (ULONG)a->WmmEnabled,
+            (ULONG)a->ShortGi20, (ULONG)a->Association.ap_mcs0, rateBuf);
+    }
     AssociationComplete(a,status);
     if(status!=DOT11_ASSOC_STATUS_SUCCESS&&status!=DOT11_ASSOC_STATUS_CANCELLED)
         status=DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED;
@@ -174,5 +222,13 @@ done:
     end.uStatus=status;
     JwIndicate(a,NDIS_STATUS_DOT11_CONNECTION_COMPLETION,&end,sizeof(end),NULL);
     a->ConnectActive=FALSE;a->ConnectRequestId=NULL;
-    JwQuality(a);
+    if(a->Connected&&status==DOT11_CONNECTION_STATUS_SUCCESS){
+        JwIndicateLinkState(a);
+        a->LastQualityTime=0;
+        JwQuality(a);
+        a->QualityBoostStartMs=JwNowMs(a);
+        a->QualityBoostStage=0;
+    }else{
+        JwQuality(a);
+    }
 }

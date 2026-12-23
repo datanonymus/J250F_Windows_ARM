@@ -67,6 +67,9 @@ enum wcnss_hal_scan_step {
 
 /* Unassociated STA legacy scan commands for the stock J250F ABI.
  * The caller supplies channels permitted by the active regulatory domain. */
+size_t wcnss_hal_scan_request_ex(uint8_t *out, size_t capacity,
+                                 enum wcnss_hal_scan_step step,
+                                 uint8_t channel, uint8_t bss_index);
 size_t wcnss_hal_scan_request(uint8_t *out, size_t capacity,
                               enum wcnss_hal_scan_step step, uint8_t channel);
 int wcnss_hal_scan_response(const uint8_t *packet, size_t length,

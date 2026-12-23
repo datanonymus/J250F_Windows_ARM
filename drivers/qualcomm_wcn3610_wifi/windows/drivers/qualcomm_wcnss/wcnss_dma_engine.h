@@ -28,6 +28,11 @@ struct wcnss_dma_engine {
     uint8_t occupied[2][WCNSS_DMA_SLOTS];
     int initialized,owned,started,quiescent,failed;
     uint32_t dropped_rx, error_mask, error_channel, error_status;
+    uint32_t rx_rekick;
+    uint32_t last_poll_activity;
+    uint32_t stop_pre_ch_en, stop_pre_csr, stop_pre_st[4];
+    uint32_t stop_post_ch_en, stop_post_csr, stop_post_st[4];
+    uint32_t stop_forced_reset;
 };
 /* No MMIO writes. The OS must supply one coherent common buffer. */
 int wcnss_dma_initialize(struct wcnss_dma_engine *,const struct wcnss_dma_ops *,
@@ -46,4 +51,5 @@ int wcnss_dma_poll(struct wcnss_dma_engine *);
 int wcnss_dma_stop(struct wcnss_dma_engine *,uint32_t timeout_ms);
 /* Shutdown-only: request stop without waiting or invoking callbacks. */
 void wcnss_dma_emergency_stop(struct wcnss_dma_engine *);
+unsigned wcnss_dma_rx_free_count(const struct wcnss_dma_engine *e, unsigned ring_index);
 #endif

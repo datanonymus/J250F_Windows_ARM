@@ -7,13 +7,20 @@
 const NDIS_OID JwSupportedOids[] = {
     OID_GEN_SUPPORTED_LIST,OID_GEN_HARDWARE_STATUS,OID_GEN_MEDIA_SUPPORTED,
     OID_GEN_MEDIA_IN_USE,OID_GEN_MAXIMUM_LOOKAHEAD,OID_GEN_MAXIMUM_FRAME_SIZE,
-    OID_GEN_LINK_SPEED,OID_GEN_TRANSMIT_BUFFER_SPACE,OID_GEN_RECEIVE_BUFFER_SPACE,
+    OID_GEN_LINK_SPEED,OID_GEN_LINK_STATE,OID_GEN_TRANSMIT_BUFFER_SPACE,OID_GEN_RECEIVE_BUFFER_SPACE,
     OID_GEN_TRANSMIT_BLOCK_SIZE,OID_GEN_RECEIVE_BLOCK_SIZE,OID_GEN_VENDOR_ID,
     OID_GEN_VENDOR_DESCRIPTION,OID_GEN_CURRENT_PACKET_FILTER,OID_GEN_CURRENT_LOOKAHEAD,
     OID_GEN_DRIVER_VERSION,OID_GEN_MAXIMUM_TOTAL_SIZE,OID_GEN_MAC_OPTIONS,
     OID_GEN_MEDIA_CONNECT_STATUS,OID_GEN_VENDOR_DRIVER_VERSION,OID_GEN_PHYSICAL_MEDIUM,
     OID_GEN_XMIT_OK,OID_GEN_RCV_OK,OID_GEN_XMIT_ERROR,OID_GEN_RCV_ERROR,
-    OID_GEN_RCV_NO_BUFFER,OID_GEN_STATISTICS,OID_GEN_INTERRUPT_MODERATION,
+    OID_GEN_RCV_NO_BUFFER,OID_GEN_BYTES_RCV,OID_GEN_BYTES_XMIT,
+    OID_GEN_DIRECTED_BYTES_XMIT,OID_GEN_DIRECTED_FRAMES_XMIT,
+    OID_GEN_MULTICAST_BYTES_XMIT,OID_GEN_MULTICAST_FRAMES_XMIT,
+    OID_GEN_BROADCAST_BYTES_XMIT,OID_GEN_BROADCAST_FRAMES_XMIT,
+    OID_GEN_DIRECTED_BYTES_RCV,OID_GEN_DIRECTED_FRAMES_RCV,
+    OID_GEN_MULTICAST_BYTES_RCV,OID_GEN_MULTICAST_FRAMES_RCV,
+    OID_GEN_BROADCAST_BYTES_RCV,OID_GEN_BROADCAST_FRAMES_RCV,
+    OID_GEN_STATISTICS,OID_GEN_INTERRUPT_MODERATION,
     OID_802_3_PERMANENT_ADDRESS,OID_802_3_CURRENT_ADDRESS,OID_802_3_MULTICAST_LIST,
     OID_802_3_MAXIMUM_LIST_SIZE,OID_PNP_QUERY_POWER,OID_PNP_SET_POWER,
     OID_DOT11_PERMANENT_ADDRESS,OID_DOT11_CURRENT_ADDRESS,
@@ -27,7 +34,9 @@ const NDIS_OID JwSupportedOids[] = {
     OID_DOT11_CURRENT_REG_DOMAIN,OID_DOT11_TEMP_TYPE,OID_DOT11_CURRENT_TX_ANTENNA,
     OID_DOT11_DIVERSITY_SUPPORT,OID_DOT11_CURRENT_RX_ANTENNA,
     OID_DOT11_SUPPORTED_POWER_LEVELS,OID_DOT11_CURRENT_TX_POWER_LEVEL,
-    OID_DOT11_CURRENT_CHANNEL,OID_DOT11_SUPPORTED_DATA_RATES_VALUE,
+    OID_DOT11_CURRENT_CHANNEL,OID_DOT11_CURRENT_CHANNEL_NUMBER,OID_DOT11_CURRENT_FREQUENCY,
+    OID_DOT11_SUPPORTED_DSSS_CHANNEL_LIST,OID_DOT11_SUPPORTED_OFDM_FREQUENCY_LIST,
+    OID_DOT11_SUPPORTED_DATA_RATES_VALUE,
     OID_DOT11_SHORT_PREAMBLE_OPTION_IMPLEMENTED,OID_DOT11_PBCC_OPTION_IMPLEMENTED,
     OID_DOT11_ERP_PBCC_OPTION_IMPLEMENTED,OID_DOT11_DSSS_OFDM_OPTION_IMPLEMENTED,
     OID_DOT11_SHORT_SLOT_TIME_OPTION_IMPLEMENTED,OID_DOT11_MULTI_DOMAIN_CAPABILITY_IMPLEMENTED,
@@ -132,9 +141,16 @@ void JwResetMib(JW_ADAPTER *a)
     a->ExcludeUnencrypted = FALSE; a->Authentication = DOT11_AUTH_ALGO_80211_OPEN;
     a->UnicastCipher = a->MulticastCipher = DOT11_CIPHER_ALGO_NONE;
     a->DefaultKey = 0; a->PairwiseKey = FALSE;
+    a->CurrentPhyId = a->Enable11n ? 1 : 0; a->ActivePhyId = 0;
+    a->DesiredPhyIds[0] = DOT11_PHY_ID_ANY; a->DesiredPhyCount = 1;
+    a->EnabledQosFlags = DOT11_QOS_PROTOCOL_FLAG_WMM;
+    a->HtEnabled = a->WmmEnabled = a->ShortGi20 = FALSE;
+    a->LinkSpeedBps = 54000000ULL;
     a->AutoConfig = DOT11_PHY_AUTO_CONFIG_ENABLED_FLAG | DOT11_MAC_AUTO_CONFIG_ENABLED_FLAG;
     a->Lookahead = 2304; a->UnreachableThreshold = 2000;
     a->MediaStreaming = a->HiddenNetwork = FALSE;
+    a->HaveRssi = FALSE; a->LastRssi = 0; a->LastReportedQuality = 0xFF;
+    a->QualityBoostStartMs = 0; a->QualityBoostStage = 3;
     a->ExcludedCount = a->ExemptionCount = 0; a->AssociationIeLength = 0;
     RtlZeroMemory(&a->DesiredSsid, sizeof(a->DesiredSsid));
     RtlCopyMemory(a->DesiredBssid, Broadcast, 6);
@@ -191,8 +207,129 @@ void JwCancelOid(NDIS_HANDLE context, PVOID id)
     NdisReleaseSpinLock(&a->Lock);
     KeSetEvent(&a->WorkEvent, IO_NO_INCREMENT, FALSE);
 }
+static NDIS_STATUS FillStatisticsOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r, BOOLEAN isDirect)
+{
+    ULONGLONG txErrors, rxErrors, rxNoBuffer, txBytes, rxBytes;
+    ULONGLONG txClass[3], rxClass[3], txClassBytes[3], rxClassBytes[3];
+    NDIS_STATISTICS_INFO s;
+    NDIS_STATUS status;
+
+    NdisAcquireSpinLock(&a->Lock);
+    txErrors = a->TxErrors; rxErrors = a->RxErrors; rxNoBuffer = a->RxNoBuffer;
+    txBytes = a->TxBytes; rxBytes = a->RxBytes;
+    RtlCopyMemory(txClass, a->TxPackets, sizeof(txClass));
+    RtlCopyMemory(rxClass, a->RxPackets, sizeof(rxClass));
+    RtlCopyMemory(txClassBytes, a->TxClassBytes, sizeof(txClassBytes));
+    RtlCopyMemory(rxClassBytes, a->RxClassBytes, sizeof(rxClassBytes));
+    NdisReleaseSpinLock(&a->Lock);
+
+    RtlZeroMemory(&s, sizeof(s));
+    JwHeader(&s.Header, NDIS_OBJECT_TYPE_DEFAULT, NDIS_STATISTICS_INFO_REVISION_1, sizeof(s));
+    s.SupportedStatistics =
+        NDIS_STATISTICS_FLAGS_VALID_DIRECTED_FRAMES_RCV |
+        NDIS_STATISTICS_FLAGS_VALID_MULTICAST_FRAMES_RCV |
+        NDIS_STATISTICS_FLAGS_VALID_BROADCAST_FRAMES_RCV |
+        NDIS_STATISTICS_FLAGS_VALID_BYTES_RCV |
+        NDIS_STATISTICS_FLAGS_VALID_RCV_DISCARDS |
+        NDIS_STATISTICS_FLAGS_VALID_RCV_ERROR |
+        NDIS_STATISTICS_FLAGS_VALID_DIRECTED_FRAMES_XMIT |
+        NDIS_STATISTICS_FLAGS_VALID_MULTICAST_FRAMES_XMIT |
+        NDIS_STATISTICS_FLAGS_VALID_BROADCAST_FRAMES_XMIT |
+        NDIS_STATISTICS_FLAGS_VALID_BYTES_XMIT |
+        NDIS_STATISTICS_FLAGS_VALID_XMIT_ERROR |
+        NDIS_STATISTICS_FLAGS_VALID_XMIT_DISCARDS |
+        NDIS_STATISTICS_FLAGS_VALID_DIRECTED_BYTES_RCV |
+        NDIS_STATISTICS_FLAGS_VALID_MULTICAST_BYTES_RCV |
+        NDIS_STATISTICS_FLAGS_VALID_BROADCAST_BYTES_RCV |
+        NDIS_STATISTICS_FLAGS_VALID_DIRECTED_BYTES_XMIT |
+        NDIS_STATISTICS_FLAGS_VALID_MULTICAST_BYTES_XMIT |
+        NDIS_STATISTICS_FLAGS_VALID_BROADCAST_BYTES_XMIT;
+    s.ifInErrors = rxErrors; s.ifOutErrors = txErrors;
+    s.ifInDiscards = rxErrors + rxNoBuffer; s.ifOutDiscards = txErrors;
+    s.ifHCInOctets = rxBytes; s.ifHCOutOctets = txBytes;
+    s.ifHCInUcastPkts = rxClass[0]; s.ifHCOutUcastPkts = txClass[0];
+    s.ifHCInMulticastPkts = rxClass[1]; s.ifHCOutMulticastPkts = txClass[1];
+    s.ifHCInBroadcastPkts = rxClass[2]; s.ifHCOutBroadcastPkts = txClass[2];
+    s.ifHCInUcastOctets = rxClassBytes[0]; s.ifHCOutUcastOctets = txClassBytes[0];
+    s.ifHCInMulticastOctets = rxClassBytes[1]; s.ifHCOutMulticastOctets = txClassBytes[1];
+    s.ifHCInBroadcastOctets = rxClassBytes[2]; s.ifHCOutBroadcastOctets = txClassBytes[2];
+
+    status = Query(r, &s, sizeof(s));
+    NdisAcquireSpinLock(&a->Lock);
+    if (isDirect) ++a->StatsDirectCalls;
+    else ++a->StatsOidCalls;
+    a->StatsLastBufLen = r->DATA.QUERY_INFORMATION.InformationBufferLength;
+    a->StatsLastStatus = status;
+    NdisReleaseSpinLock(&a->Lock);
+    return status;
+}
+
+static NDIS_STATUS FillLinkStateOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
+{
+    NDIS_LINK_STATE ls;
+    ULONGLONG speed = a->LinkSpeedBps ? a->LinkSpeedBps : (a->Enable11n ? 65000000ULL : 54000000ULL);
+    RtlZeroMemory(&ls, sizeof(ls));
+    JwHeader(&ls.Header, NDIS_OBJECT_TYPE_DEFAULT,
+        NDIS_LINK_STATE_REVISION_1, NDIS_SIZEOF_LINK_STATE_REVISION_1);
+    ls.MediaConnectState = MediaConnectStateConnected;
+    ls.MediaDuplexState = MediaDuplexStateFull;
+    ls.XmitLinkSpeed = speed;
+    ls.RcvLinkSpeed = speed;
+    ls.PauseFunctions = NdisPauseFunctionsUnsupported;
+    ls.AutoNegotiationFlags =
+        NDIS_LINK_STATE_XMIT_LINK_SPEED_AUTO_NEGOTIATED |
+        NDIS_LINK_STATE_RCV_LINK_SPEED_AUTO_NEGOTIATED |
+        NDIS_LINK_STATE_DUPLEX_AUTO_NEGOTIATED;
+    NdisAcquireSpinLock(&a->Lock);
+    ++a->LinkStateOidCalls;
+    NdisReleaseSpinLock(&a->Lock);
+    return Query(r, &ls, sizeof(ls));
+}
+
 NDIS_STATUS JwDirectOid(NDIS_HANDLE context, PNDIS_OID_REQUEST request)
-{ UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(request); return NDIS_STATUS_NOT_SUPPORTED; }
+{
+    JW_ADAPTER *a = context;
+    NDIS_OID oid;
+    ULONGLONG val = 0;
+    if (!a || !request || request->PortNumber != NDIS_DEFAULT_PORT_NUMBER)
+        return NDIS_STATUS_NOT_SUPPORTED;
+    if (request->RequestType != NdisRequestQueryInformation &&
+        request->RequestType != NdisRequestQueryStatistics)
+        return NDIS_STATUS_NOT_SUPPORTED;
+    oid = request->DATA.QUERY_INFORMATION.Oid;
+    NdisAcquireSpinLock(&a->Lock);
+    ++a->DirectAnyCalls;
+    a->LastDirectOid = oid;
+    NdisReleaseSpinLock(&a->Lock);
+    if (oid == OID_GEN_STATISTICS)
+        return FillStatisticsOid(a, request, TRUE);
+    if (oid == OID_GEN_LINK_STATE)
+        return FillLinkStateOid(a, request);
+    NdisAcquireSpinLock(&a->Lock);
+    switch (oid) {
+    case OID_GEN_BYTES_RCV: val = a->RxBytes; break;
+    case OID_GEN_BYTES_XMIT: val = a->TxBytes; break;
+    case OID_GEN_RCV_OK: val = a->RxOk; break;
+    case OID_GEN_XMIT_OK: val = a->TxOk; break;
+    case OID_GEN_DIRECTED_BYTES_RCV: val = a->RxClassBytes[0]; break;
+    case OID_GEN_DIRECTED_FRAMES_RCV: val = a->RxPackets[0]; break;
+    case OID_GEN_MULTICAST_BYTES_RCV: val = a->RxClassBytes[1]; break;
+    case OID_GEN_MULTICAST_FRAMES_RCV: val = a->RxPackets[1]; break;
+    case OID_GEN_BROADCAST_BYTES_RCV: val = a->RxClassBytes[2]; break;
+    case OID_GEN_BROADCAST_FRAMES_RCV: val = a->RxPackets[2]; break;
+    case OID_GEN_DIRECTED_BYTES_XMIT: val = a->TxClassBytes[0]; break;
+    case OID_GEN_DIRECTED_FRAMES_XMIT: val = a->TxPackets[0]; break;
+    case OID_GEN_MULTICAST_BYTES_XMIT: val = a->TxClassBytes[1]; break;
+    case OID_GEN_MULTICAST_FRAMES_XMIT: val = a->TxPackets[1]; break;
+    case OID_GEN_BROADCAST_BYTES_XMIT: val = a->TxClassBytes[2]; break;
+    case OID_GEN_BROADCAST_FRAMES_XMIT: val = a->TxPackets[2]; break;
+    default:
+        NdisReleaseSpinLock(&a->Lock);
+        return NDIS_STATUS_NOT_SUPPORTED;
+    }
+    NdisReleaseSpinLock(&a->Lock);
+    return Counter(request, val);
+}
 void JwCancelDirectOid(NDIS_HANDLE context, PVOID id)
 { UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(id); }
 
@@ -221,9 +358,22 @@ static NDIS_STATUS BssList(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
         ULONG fixed = FIELD_OFFSET(DOT11_BSS_ENTRY, ucBuffer), bytes = fixed + (ULONG)e->info.ie_length;
         if (bytes > length - used) break;
         RtlZeroMemory(&b, sizeof(b));
-        b.uPhyId = 0; b.PhySpecificInfo.uChCenterFrequency = JwFrequency(e->info.channel);
+        b.uPhyId = 0;
+        if (a->Enable11n) {
+            for (ULONG off = 0; off + 2 <= e->info.ie_length; ) {
+                ULONG len = e->ies[off + 1];
+                if (len > e->info.ie_length - off - 2) break;
+                if (e->ies[off] == 45 && len == 26) { b.uPhyId = 1; break; }
+                off += 2 + len;
+            }
+        }
+        b.PhySpecificInfo.uChCenterFrequency = JwFrequency(e->info.channel) / 1000u;
         RtlCopyMemory(b.dot11BSSID, e->info.bssid, 6); b.dot11BSSType = dot11_BSS_type_infrastructure;
-        if (e->signal_valid) { b.lRSSI = e->rssi; b.uLinkQuality = e->rssi <= -100 ? 0 : e->rssi >= -50 ? 100 : 2 * (e->rssi + 100); }
+        if (e->signal_valid) { b.lRSSI = e->rssi; b.uLinkQuality = JwRssiToQuality(e->rssi); }
+        if (a->Connected && a->HaveRssi && JwMacEqual(e->info.bssid, a->Bssid)) {
+            b.lRSSI = a->LastRssi;
+            b.uLinkQuality = JwRssiToQuality(a->LastRssi);
+        }
         b.bInRegDomain = e->info.channel >= 1 && e->info.channel <= 11;
         b.usBeaconPeriod = e->info.beacon_interval; b.ullTimestamp = e->info.timestamp;
         if (e->host_timestamp_ms <= now && now - e->host_timestamp_ms < 86400000ULL)
@@ -246,10 +396,12 @@ static NDIS_STATUS QueryOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
     NDIS_OID oid = r->DATA.QUERY_INFORMATION.Oid;
     ULONG value = 0;
     ULONGLONG txOk,txErrors,rxOk,rxErrors,rxNoBuffer,txBytes,rxBytes,txClass[3],rxClass[3];
+    ULONGLONG txClassBytes[3],rxClassBytes[3];
     NdisAcquireSpinLock(&a->Lock);
     txOk=a->TxOk;txErrors=a->TxErrors;rxOk=a->RxOk;rxErrors=a->RxErrors;
     rxNoBuffer=a->RxNoBuffer;txBytes=a->TxBytes;rxBytes=a->RxBytes;
     RtlCopyMemory(txClass,a->TxPackets,sizeof(txClass));RtlCopyMemory(rxClass,a->RxPackets,sizeof(rxClass));
+    RtlCopyMemory(txClassBytes,a->TxClassBytes,sizeof(txClassBytes));RtlCopyMemory(rxClassBytes,a->RxClassBytes,sizeof(rxClassBytes));
     NdisReleaseSpinLock(&a->Lock);
     switch (oid) {
     case OID_GEN_SUPPORTED_LIST: return Query(r, JwSupportedOids, JwSupportedOidsSize);
@@ -258,13 +410,14 @@ static NDIS_STATUS QueryOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
     case OID_GEN_PHYSICAL_MEDIUM: return Number(r, NdisPhysicalMediumNative802_11);
     case OID_GEN_MAXIMUM_LOOKAHEAD: case OID_GEN_MAXIMUM_FRAME_SIZE: return Number(r, 2304);
     case OID_GEN_MAXIMUM_TOTAL_SIZE: case OID_GEN_TRANSMIT_BLOCK_SIZE: case OID_GEN_RECEIVE_BLOCK_SIZE: return Number(r, 2346);
-    case OID_GEN_LINK_SPEED: return Number(r, a->Connected ? 0xffffffffu : 0u);
+    case OID_GEN_LINK_SPEED: return Number(r, a->Connected ? (ULONG)((a->LinkSpeedBps ? a->LinkSpeedBps : 54000000ULL) / 100ULL) : 0u);
+    case OID_GEN_LINK_STATE: return FillLinkStateOid(a, r);
     case OID_GEN_TRANSMIT_BUFFER_SPACE: return Number(r, JW_TX_COUNT * 2346u);
     case OID_GEN_RECEIVE_BUFFER_SPACE: return Number(r, 128u * 4096u);
     case OID_GEN_VENDOR_ID: return Number(r, 0x00ffffffu); /* No fabricated registered OUI. */
-    case OID_GEN_VENDOR_DESCRIPTION: { static const char name[] = "HienoB J250F WCN3610 Native Wi-Fi"; return Query(r, name, sizeof(name)); }
+    case OID_GEN_VENDOR_DESCRIPTION: { static const char name[] = "Samsung Galaxy J2 Pro (J250F) WCN3610 Native Wi-Fi"; return Query(r, name, sizeof(name)); }
     case OID_GEN_DRIVER_VERSION: { USHORT version = 0x0628; return Query(r, &version, sizeof(version)); }
-    case OID_GEN_VENDOR_DRIVER_VERSION: return Number(r, 233);
+    case OID_GEN_VENDOR_DRIVER_VERSION: return Number(r, 256);
     case OID_GEN_CURRENT_PACKET_FILTER: return Number(r, a->PacketFilter);
     case OID_GEN_CURRENT_LOOKAHEAD: return Number(r, a->Lookahead);
     case OID_GEN_MAC_OPTIONS: return Number(r, NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_NO_LOOPBACK);
@@ -276,35 +429,65 @@ static NDIS_STATUS QueryOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
         return Query(r, a->Multicast, a->MulticastCount * 6);
     case OID_802_3_MAXIMUM_LIST_SIZE: case OID_DOT11_MAXIMUM_LIST_SIZE:
         return Number(r, JW_MULTICAST_MAX);
-    case OID_GEN_XMIT_OK: return Counter(r, txOk);
-    case OID_GEN_RCV_OK: return Counter(r, rxOk);
+    case OID_GEN_XMIT_OK:
+    case OID_GEN_RCV_OK:
+    case OID_GEN_BYTES_RCV:
+    case OID_GEN_BYTES_XMIT:
+    case OID_GEN_DIRECTED_BYTES_XMIT:
+    case OID_GEN_DIRECTED_FRAMES_XMIT:
+    case OID_GEN_MULTICAST_BYTES_XMIT:
+    case OID_GEN_MULTICAST_FRAMES_XMIT:
+    case OID_GEN_BROADCAST_BYTES_XMIT:
+    case OID_GEN_BROADCAST_FRAMES_XMIT:
+    case OID_GEN_DIRECTED_BYTES_RCV:
+    case OID_GEN_DIRECTED_FRAMES_RCV:
+    case OID_GEN_MULTICAST_BYTES_RCV:
+    case OID_GEN_MULTICAST_FRAMES_RCV:
+    case OID_GEN_BROADCAST_BYTES_RCV:
+    case OID_GEN_BROADCAST_FRAMES_RCV:
+        NdisAcquireSpinLock(&a->Lock);
+        ++a->OtherStatsCalls;
+        a->LastOtherStatsOid = oid;
+        NdisReleaseSpinLock(&a->Lock);
+        switch (oid) {
+        case OID_GEN_XMIT_OK: return Counter(r, txOk);
+        case OID_GEN_RCV_OK: return Counter(r, rxOk);
+        case OID_GEN_BYTES_RCV: return Counter(r, rxBytes);
+        case OID_GEN_BYTES_XMIT: return Counter(r, txBytes);
+        case OID_GEN_DIRECTED_BYTES_XMIT: return Counter(r, txClassBytes[0]);
+        case OID_GEN_DIRECTED_FRAMES_XMIT: return Counter(r, txClass[0]);
+        case OID_GEN_MULTICAST_BYTES_XMIT: return Counter(r, txClassBytes[1]);
+        case OID_GEN_MULTICAST_FRAMES_XMIT: return Counter(r, txClass[1]);
+        case OID_GEN_BROADCAST_BYTES_XMIT: return Counter(r, txClassBytes[2]);
+        case OID_GEN_BROADCAST_FRAMES_XMIT: return Counter(r, txClass[2]);
+        case OID_GEN_DIRECTED_BYTES_RCV: return Counter(r, rxClassBytes[0]);
+        case OID_GEN_DIRECTED_FRAMES_RCV: return Counter(r, rxClass[0]);
+        case OID_GEN_MULTICAST_BYTES_RCV: return Counter(r, rxClassBytes[1]);
+        case OID_GEN_MULTICAST_FRAMES_RCV: return Counter(r, rxClass[1]);
+        case OID_GEN_BROADCAST_BYTES_RCV: return Counter(r, rxClassBytes[2]);
+        default: return Counter(r, rxClass[2]);
+        }
     case OID_GEN_XMIT_ERROR: return Counter(r, txErrors);
     case OID_GEN_RCV_ERROR: return Counter(r, rxErrors);
     case OID_GEN_RCV_NO_BUFFER: return Counter(r, rxNoBuffer);
-    case OID_GEN_STATISTICS: {
-        NDIS_STATISTICS_INFO s; RtlZeroMemory(&s,sizeof(s));
-        JwHeader(&s.Header,NDIS_OBJECT_TYPE_DEFAULT,NDIS_STATISTICS_INFO_REVISION_1,sizeof(s));
-        /* This structure uses VALID_* bits, unlike adapter attributes, which
-         * use the separate NDIS_STATISTICS_*_SUPPORTED enumeration. */
-        s.SupportedStatistics = NDIS_STATISTICS_FLAGS_VALID_DIRECTED_FRAMES_RCV |
-            NDIS_STATISTICS_FLAGS_VALID_MULTICAST_FRAMES_RCV | NDIS_STATISTICS_FLAGS_VALID_BROADCAST_FRAMES_RCV |
-            NDIS_STATISTICS_FLAGS_VALID_BYTES_RCV | NDIS_STATISTICS_FLAGS_VALID_RCV_DISCARDS |
-            NDIS_STATISTICS_FLAGS_VALID_RCV_ERROR | NDIS_STATISTICS_FLAGS_VALID_DIRECTED_FRAMES_XMIT |
-            NDIS_STATISTICS_FLAGS_VALID_MULTICAST_FRAMES_XMIT | NDIS_STATISTICS_FLAGS_VALID_BROADCAST_FRAMES_XMIT |
-            NDIS_STATISTICS_FLAGS_VALID_BYTES_XMIT | NDIS_STATISTICS_FLAGS_VALID_XMIT_ERROR;
-        s.ifInErrors=rxErrors;s.ifOutErrors=txErrors;s.ifInDiscards=rxErrors+rxNoBuffer;
-        s.ifHCInOctets=rxBytes;s.ifHCOutOctets=txBytes;
-        s.ifHCInUcastPkts=rxClass[0];s.ifHCOutUcastPkts=txClass[0];
-        s.ifHCInMulticastPkts=rxClass[1];s.ifHCOutMulticastPkts=txClass[1];
-        s.ifHCInBroadcastPkts=rxClass[2];s.ifHCOutBroadcastPkts=txClass[2];
-        return Query(r,&s,sizeof(s));
-    }
+    case OID_GEN_STATISTICS: return FillStatisticsOid(a, r, FALSE);
     case OID_GEN_INTERRUPT_MODERATION: {
         NDIS_INTERRUPT_MODERATION_PARAMETERS p;RtlZeroMemory(&p,sizeof(p));
         JwHeader(&p.Header,NDIS_OBJECT_TYPE_DEFAULT,NDIS_INTERRUPT_MODERATION_PARAMETERS_REVISION_1,sizeof(p));
         p.InterruptModeration=NdisInterruptModerationNotSupported;return Query(r,&p,sizeof(p));
     }
-    case OID_PNP_QUERY_POWER: return NDIS_STATUS_SUCCESS;
+    case OID_PNP_QUERY_POWER: {
+        ULONG st = 0;
+        ULONG reqD, curD;
+        if (r->DATA.QUERY_INFORMATION.InformationBuffer && r->DATA.QUERY_INFORMATION.InformationBufferLength >= 4)
+            RtlCopyMemory(&st, r->DATA.QUERY_INFORMATION.InformationBuffer, 4);
+        reqD = (st >= NdisDeviceStateD0) ? (st - NdisDeviceStateD0) : 99u;
+        curD = (a->PowerState >= NdisDeviceStateD0) ? (ULONG)(a->PowerState - NdisDeviceStateD0) : 99u;
+        if (st == NdisDeviceStateD0) {
+            JwLogf("OID PNP_QUERY_POWER req=D%u cur=D%u nic=%u -> SUCCESS", reqD, curD, (ULONG)a->NicPower);
+        }
+        return NDIS_STATUS_SUCCESS;
+    }
     case OID_DOT11_MPDU_MAX_LENGTH: return Number(r,2346);
     case OID_DOT11_OPERATION_MODE_CAPABILITY: {
         DOT11_OPERATION_MODE_CAPABILITY p={0,2,0,JW_TX_COUNT,128,DOT11_OPERATION_MODE_EXTENSIBLE_STATION};return Query(r,&p,sizeof(p));
@@ -333,7 +516,13 @@ static NDIS_STATUS QueryOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
     case OID_DOT11_SHORT_RETRY_LIMIT: case OID_DOT11_LONG_RETRY_LIMIT: return Number(r,6);
     case OID_DOT11_FRAGMENTATION_THRESHOLD: return Number(r,2346);
     case OID_DOT11_SUPPORTED_PHY_TYPES: {
-        DOT11_SUPPORTED_PHY_TYPES p={1,1,{dot11_phy_type_erp}};return Query(r,&p,sizeof(p));
+        if (a->Enable11n) {
+            struct { ULONG uNumOfEntries; ULONG uTotalNumOfEntries; DOT11_PHY_TYPE dot11PHYType[2]; } p = {2, 2, {dot11_phy_type_erp, dot11_phy_type_ht}};
+            return Query(r, &p, sizeof(p));
+        } else {
+            struct { ULONG uNumOfEntries; ULONG uTotalNumOfEntries; DOT11_PHY_TYPE dot11PHYType[1]; } p = {1, 1, {dot11_phy_type_erp}};
+            return Query(r, &p, sizeof(p));
+        }
     }
     case OID_DOT11_CURRENT_REG_DOMAIN: return Number(r,DOT11_REG_DOMAIN_OTHER);
     case OID_DOT11_TEMP_TYPE: return Number(r,dot11_temp_type_unknown);
@@ -344,8 +533,26 @@ static NDIS_STATUS QueryOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
     }
     case OID_DOT11_CURRENT_TX_POWER_LEVEL: return Number(r,1);
     case OID_DOT11_CURRENT_CHANNEL:
-        return a->Connected?Number(r,a->CurrentBss.info.channel):NDIS_STATUS_INVALID_STATE;
-    case OID_DOT11_SUPPORTED_DATA_RATES_VALUE: return Query(r,&a->Attributes.Phy.SupportedDataRatesValue,sizeof(a->Attributes.Phy.SupportedDataRatesValue));
+    case OID_DOT11_CURRENT_CHANNEL_NUMBER:
+    case OID_DOT11_CURRENT_FREQUENCY:
+        return Number(r, a->Connected && a->CurrentBss.info.channel >= 1 && a->CurrentBss.info.channel <= 14
+            ? (ULONG)a->CurrentBss.info.channel : 1u);
+    case OID_DOT11_SUPPORTED_DSSS_CHANNEL_LIST: {
+        struct { ULONG uNumOfEntries; ULONG uTotalNumOfEntries; ULONG uChannel[11]; } p = {
+            11, 11, { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }
+        };
+        return Query(r, &p, sizeof(p));
+    }
+    case OID_DOT11_SUPPORTED_OFDM_FREQUENCY_LIST: {
+        struct { ULONG uNumOfEntries; ULONG uTotalNumOfEntries; ULONG uCenterFrequency[11]; } p = {
+            11, 11, { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462 }
+        };
+        return Query(r, &p, sizeof(p));
+    }
+    case OID_DOT11_SUPPORTED_DATA_RATES_VALUE: {
+        ULONG pid = a->CurrentPhyId < 2u ? a->CurrentPhyId : 0u;
+        return Query(r,&a->Attributes.Phys[pid].SupportedDataRatesValue,sizeof(a->Attributes.Phys[pid].SupportedDataRatesValue));
+    }
     case OID_DOT11_SHORT_PREAMBLE_OPTION_IMPLEMENTED: case OID_DOT11_SHORT_SLOT_TIME_OPTION_IMPLEMENTED: return Boolean(r,TRUE);
     case OID_DOT11_PBCC_OPTION_IMPLEMENTED: case OID_DOT11_ERP_PBCC_OPTION_IMPLEMENTED:
     case OID_DOT11_DSSS_OFDM_OPTION_IMPLEMENTED: case OID_DOT11_MULTI_DOMAIN_CAPABILITY_IMPLEMENTED:
@@ -360,12 +567,21 @@ static NDIS_STATUS QueryOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
     case OID_DOT11_EXCLUDE_UNENCRYPTED: return Boolean(r,a->ExcludeUnencrypted);
     case OID_DOT11_STATISTICS: {
         DOT11_STATISTICS s;RtlZeroMemory(&s,sizeof(s));JwHeader(&s.Header,NDIS_OBJECT_TYPE_DEFAULT,1,sizeof(s));
-        /* DMA reclamation is not an over-the-air ACK. RF retries, FCS and
-         * security-drop counts belong to firmware and are unavailable here. */
+        NdisAcquireSpinLock(&a->Lock);
+        ++a->Dot11StatsCalls;
+        NdisReleaseSpinLock(&a->Lock);
         s.ullFourWayHandshakeFailures=DOT11_STATISTICS_UNKNOWN;
         RtlFillMemory(&s.MacUcastCounters,sizeof(s.MacUcastCounters),0xff);
         RtlFillMemory(&s.MacMcastCounters,sizeof(s.MacMcastCounters),0xff);
         RtlFillMemory(s.PhyCounters,sizeof(s.PhyCounters),0xff);
+        s.MacUcastCounters.ullTransmittedFrameCount=txClass[0];
+        s.MacUcastCounters.ullReceivedFrameCount=rxClass[0];
+        s.MacUcastCounters.ullTransmittedFailureFrameCount=txErrors;
+        s.MacUcastCounters.ullReceivedFailureFrameCount=rxErrors;
+        s.MacMcastCounters.ullTransmittedFrameCount=txClass[1]+txClass[2];
+        s.MacMcastCounters.ullReceivedFrameCount=rxClass[1]+rxClass[2];
+        s.MacMcastCounters.ullTransmittedFailureFrameCount=0;
+        s.MacMcastCounters.ullReceivedFailureFrameCount=0;
         return Query(r,&s,sizeof(s));
     }
     case OID_DOT11_PRIVACY_EXEMPTION_LIST: return List(r,1,sizeof(DOT11_PRIVACY_EXEMPTION_LIST),a->Exemptions,a->ExemptionCount,sizeof(DOT11_PRIVACY_EXEMPTION));
@@ -398,9 +614,12 @@ static NDIS_STATUS QueryOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
         }
         return List(r,1,sizeof(DOT11_ASSOCIATION_INFO_LIST),&p,a->Connected?1:0,sizeof(p));
     }
-    case OID_DOT11_DESIRED_PHY_LIST: case OID_DOT11_ACTIVE_PHY_LIST:
-        return List(r,1,sizeof(DOT11_PHY_ID_LIST),&value,oid==OID_DOT11_ACTIVE_PHY_LIST&&!a->Connected?0:1,sizeof(value));
-    case OID_DOT11_CURRENT_PHY_ID: return Number(r,0);
+    case OID_DOT11_DESIRED_PHY_LIST:
+        return List(r,1,sizeof(DOT11_PHY_ID_LIST),a->DesiredPhyIds,a->DesiredPhyCount?a->DesiredPhyCount:1u,sizeof(ULONG));
+    case OID_DOT11_ACTIVE_PHY_LIST:
+        value = a->ActivePhyId;
+        return List(r,1,sizeof(DOT11_PHY_ID_LIST),&value,a->Connected?1u:0u,sizeof(value));
+    case OID_DOT11_CURRENT_PHY_ID: return Number(r,a->CurrentPhyId);
     case OID_DOT11_MEDIA_STREAMING_ENABLED: return Boolean(r,a->MediaStreaming);
     case OID_DOT11_UNREACHABLE_DETECTION_THRESHOLD: return Number(r,a->UnreachableThreshold);
     case OID_DOT11_EXTSTA_CAPABILITY: {
@@ -410,14 +629,19 @@ static NDIS_STATUS QueryOid(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
         return Query(r,&p,sizeof(p));
     }
     case OID_DOT11_DATA_RATE_MAPPING_TABLE: {
-        DOT11_DATA_RATE_MAPPING_TABLE p;RtlZeroMemory(&p,sizeof(p));JwHeader(&p.Header,NDIS_OBJECT_TYPE_DEFAULT,1,sizeof(p));
-        p.uDataRateMappingLength=12;RtlCopyMemory(p.DataRateMappingEntries,a->Attributes.Phy.DataRateMappingEntries,12*sizeof(DOT11_DATA_RATE_MAPPING_ENTRY));
+        DOT11_DATA_RATE_MAPPING_TABLE p;
+        ULONG pid = a->CurrentPhyId < 2u ? a->CurrentPhyId : 0u;
+        ULONG cnt = a->Attributes.Phys[pid].uNumDataRateMappingEntries;
+        RtlZeroMemory(&p,sizeof(p));JwHeader(&p.Header,NDIS_OBJECT_TYPE_DEFAULT,1,sizeof(p));
+        p.uDataRateMappingLength=cnt;
+        RtlCopyMemory(p.DataRateMappingEntries,a->Attributes.Phys[pid].DataRateMappingEntries,cnt*sizeof(DOT11_DATA_RATE_MAPPING_ENTRY));
         return Query(r,&p,sizeof(p));
     }
     case OID_DOT11_SUPPORTED_COUNTRY_OR_REGION_STRING: return List(r,1,sizeof(DOT11_COUNTRY_OR_REGION_STRING_LIST),NULL,0,3);
     case OID_DOT11_DESIRED_COUNTRY_OR_REGION_STRING: {static const UCHAR country[3]={0};return Query(r,country,3);}
     case OID_DOT11_QOS_PARAMS: {
-        DOT11_QOS_PARAMS p;RtlZeroMemory(&p,sizeof(p));JwHeader(&p.Header,NDIS_OBJECT_TYPE_DEFAULT,1,sizeof(p));return Query(r,&p,sizeof(p));
+        DOT11_QOS_PARAMS p;RtlZeroMemory(&p,sizeof(p));JwHeader(&p.Header,NDIS_OBJECT_TYPE_DEFAULT,1,sizeof(p));
+        p.ucEnabledQoSProtocolFlags=a->EnabledQosFlags;return Query(r,&p,sizeof(p));
     }
     case OID_DOT11_HIDDEN_NETWORK_ENABLED: return Boolean(r,a->HiddenNetwork);
     default: return NDIS_STATUS_NOT_SUPPORTED;
@@ -434,12 +658,11 @@ NDIS_STATUS JwQueueScan(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
     UCHAR channels[14];
     if(length<fixed){r->DATA.SET_INFORMATION.BytesNeeded=fixed;return NDIS_STATUS_INVALID_LENGTH;}
     RtlZeroMemory(&s,sizeof(s));RtlCopyMemory(&s,buffer,fixed);
-    if(a->ScanPending||a->ScanActive||a->ConnectActive||a->Connected)return NDIS_STATUS_INVALID_STATE;
+    if(a->ScanPending||a->ScanActive||a->ConnectActive||a->ConnectPending)return NDIS_STATUS_INVALID_STATE;
     if(!a->NicPower||a->RadioFailed||a->PowerState!=NdisDeviceStateD0)return NDIS_STATUS_ADAPTER_NOT_READY;
     if(s.dot11BSSType!=dot11_BSS_type_infrastructure&&s.dot11BSSType!=dot11_BSS_type_any)return NDIS_STATUS_NOT_SUPPORTED;
     ULONG type=(ULONG)s.dot11ScanType & ~(ULONG)dot11_scan_type_forced;
-    if(type!=dot11_scan_type_passive&&type!=dot11_scan_type_auto)return NDIS_STATUS_NOT_SUPPORTED;
-    if(s.bUseRequestIE||s.uIEsLength)return NDIS_STATUS_NOT_SUPPORTED;
+    if(type!=dot11_scan_type_active&&type!=dot11_scan_type_passive&&type!=dot11_scan_type_auto)return NDIS_STATUS_NOT_SUPPORTED;
     if(s.uNumOfdot11SSIDs>1 || !JwRange(length,s.udot11SSIDsOffset,s.uNumOfdot11SSIDs*sizeof(DOT11_SSID)) ||
        s.uNumOfRequestIDs>16 || !JwRange(length,s.uRequestIDsOffset,s.uNumOfRequestIDs*sizeof(ULONG)) ||
        s.uNumOfPhyTypeInfos>1)return NDIS_STATUS_INVALID_DATA;
@@ -471,6 +694,9 @@ NDIS_STATUS JwQueueScan(JW_ADAPTER *a, PNDIS_OID_REQUEST r)
             }
         }
     }
+    if(dwell<105)dwell=105;
+    if(a->Connected&&dwell>110)dwell=110;
+    else if(!a->Connected&&dwell>150)dwell=150;
     RtlCopyMemory(a->ScanChannels,channels,count);a->ScanChannelCount=count;a->ScanDwell=dwell;
     a->ScanRequestId=r->RequestId;a->ScanPending=TRUE;
     r->DATA.SET_INFORMATION.BytesRead=length;return NDIS_STATUS_SUCCESS;
@@ -479,14 +705,26 @@ void JwRunScan(JW_ADAPTER *a)
 {
     struct wcnss_radio_scan s;
     NDIS_STATUS status;
+    int rrc = RADIO_CANCELLED;
     a->ScanPending=FALSE;a->ScanActive=TRUE;
     s.channels=a->ScanChannels;s.channel_count=a->ScanChannelCount;s.dwell_ms=a->ScanDwell;s.timeout_ms=8000;
-    if(a->Halting||a->Shutdown||a->Paused||a->CancelOperation)status=NDIS_STATUS_REQUEST_ABORTED;
-    else status=JwRadioStatus(wcnss_radio_scan(a->Radio,&s));
+    if(a->Halting||a->Shutdown||a->Paused||a->CancelOperation) {
+        status=NDIS_STATUS_REQUEST_ABORTED;
+    } else {
+        rrc=wcnss_radio_scan(a->Radio,&s);
+        JwFlushRxBatch(a);
+        status=JwRadioStatus(rrc);
+    }
     a->ScanActive=FALSE;
+    {
+        const struct wcnss_bss_cache *c=wcnss_radio_bss(a->Radio);
+        ULONG bssCount=c?(ULONG)c->count:0;
+        JwLogf("SCAN conn=%u ch=%u dwell=%u rc=%d bss=%u",
+            (ULONG)a->Connected, a->ScanChannelCount, a->ScanDwell, rrc, bssCount);
+    }
     JwIndicate(a,NDIS_STATUS_DOT11_SCAN_CONFIRM,&status,sizeof(status),a->ScanRequestId);
     a->ScanRequestId=NULL;
-    if(status==NDIS_STATUS_HARD_ERRORS)InterlockedExchange(&a->RadioFailed,1);
+    if(rrc!=RADIO_CANCELLED&&status==NDIS_STATUS_HARD_ERRORS)InterlockedExchange(&a->RadioFailed,1);
 }
 
 static NDIS_STATUS Key(JW_ADAPTER *a,PNDIS_OID_REQUEST r,int pairwise)
@@ -532,7 +770,26 @@ static NDIS_STATUS Key(JW_ADAPTER *a,PNDIS_OID_REQUEST r,int pairwise)
         RtlCopyMemory(k.key,material+fixed,16);RtlCopyMemory(k.receive_sequence,p.ucIV48Counter,6);
     }else if(keyLength)return NDIS_STATUS_INVALID_DATA;
     int rc=wcnss_radio_set_key(a->Radio,&k);
-    if(rc==RADIO_OK){if(pairwise)a->PairwiseKey=!k.remove;else a->GroupKeys[k.index]=!k.remove;}
+    if(rc==RADIO_OK){
+        if(pairwise){
+            a->PairwiseKey=!k.remove;
+            if(!k.remove){
+                JwIndicateLinkState(a);
+                a->LastQualityTime=0;
+                JwQuality(a);
+                a->QualityBoostStartMs=JwNowMs(a);
+                a->QualityBoostStage=0;
+            }
+        } else {
+            a->GroupKeys[k.index]=!k.remove;
+            if(!k.remove){
+                a->LastQualityTime=0;
+                JwQuality(a);
+                a->QualityBoostStartMs=JwNowMs(a);
+                a->QualityBoostStage=0;
+            }
+        }
+    }
     RtlSecureZeroMemory(&k,sizeof(k));return JwRadioStatus(rc);
 }
 
@@ -545,30 +802,30 @@ static NDIS_STATUS Disconnect(JW_ADAPTER *a,DOT11_ASSOC_STATUS reason)
 }
 static void PhyState(JW_ADAPTER *a)
 {
-    DOT11_PHY_STATE_PARAMETERS p;RtlZeroMemory(&p,sizeof(p));
-    JwHeader(&p.Header,NDIS_OBJECT_TYPE_DEFAULT,DOT11_PHY_STATE_PARAMETERS_REVISION_1,sizeof(p));
-    p.uPhyId=0;p.bHardwarePhyState=TRUE;p.bSoftwarePhyState=a->NicPower;
-    JwIndicate(a,NDIS_STATUS_DOT11_PHY_STATE_CHANGED,&p,sizeof(p),NULL);
-}
-static NDIS_STATUS StopRadio(JW_ADAPTER *a)
-{
-    NDIS_STATUS status=NDIS_STATUS_SUCCESS;
-    if(a->RadioStarted){
-        a->Stopping=TRUE;status=JwRadioStatus(wcnss_radio_stop(a->Radio));a->Stopping=FALSE;
-        a->RetainDma=!wcnss_radio_dma_quiescent(a->Radio);a->RadioStarted=FALSE;
-        if(status!=NDIS_STATUS_SUCCESS)InterlockedExchange(&a->RadioFailed,1);
+    DOT11_PHY_STATE_PARAMETERS p;
+    ULONG nPhys = a->Enable11n ? 2u : 1u;
+    for (ULONG pid = 0; pid < nPhys; ++pid) {
+        RtlZeroMemory(&p,sizeof(p));
+        JwHeader(&p.Header,NDIS_OBJECT_TYPE_DEFAULT,DOT11_PHY_STATE_PARAMETERS_REVISION_1,sizeof(p));
+        p.uPhyId=pid;p.bHardwarePhyState=TRUE;p.bSoftwarePhyState=a->NicPower;
+        JwIndicate(a,NDIS_STATUS_DOT11_PHY_STATE_CHANGED,&p,sizeof(p),NULL);
     }
-    JwDisassociate(a,DOT11_ASSOC_STATUS_RADIO_OFF);
-    JwCompleteAllSends(a,NDIS_STATUS_LOW_POWER_STATE);
-    return status;
 }
-static NDIS_STATUS StartRadio(JW_ADAPTER *a)
+static NDIS_STATUS SoftRecoverRadio(JW_ADAPTER *a)
 {
-    if(a->Shutdown||a->Halting||a->RadioFailed)return NDIS_STATUS_HARD_ERRORS;
-    if(a->RadioStarted)return NDIS_STATUS_SUCCESS;
-    int rc=wcnss_radio_restart(a->Radio);
-    if(rc==RADIO_OK){a->RadioStarted=TRUE;a->RetainDma=FALSE;return NDIS_STATUS_SUCCESS;}
-    a->RetainDma=!wcnss_radio_dma_quiescent(a->Radio);InterlockedExchange(&a->RadioFailed,1);
+    int rc;
+    if (a->Shutdown || a->Halting || !a->RadioInitialized || !a->Radio)
+        return NDIS_STATUS_ADAPTER_NOT_READY;
+    InterlockedExchange(&a->CancelOperation, 0);
+    rc = wcnss_radio_soft_recover(a->Radio);
+    if (rc == RADIO_OK) {
+        InterlockedExchange(&a->RadioFailed, 0);
+        a->RadioStarted = TRUE;
+        a->RetainDma = FALSE;
+        JwLogf("RECOVER radio OK");
+        return NDIS_STATUS_SUCCESS;
+    }
+    JwLogf("RECOVER radio FAIL rc=%d", rc);
     return JwRadioStatus(rc);
 }
 static NDIS_STATUS Reset(JW_ADAPTER *a,PNDIS_OID_REQUEST r)
@@ -581,19 +838,36 @@ static NDIS_STATUS Reset(JW_ADAPTER *a,PNDIS_OID_REQUEST r)
     RtlCopyMemory(&request,r->DATA.METHOD_INFORMATION.InformationBuffer,sizeof(request));
     if(request.dot11ResetType<dot11_reset_type_phy||request.dot11ResetType>dot11_reset_type_phy_and_mac||request.bSetDefaultMIB>1||
        (!JwMacEqual(request.dot11MacAddress,zero)&&!JwMacEqual(request.dot11MacAddress,a->Mac)))return NDIS_STATUS_INVALID_DATA;
+    a->ScanPending=FALSE;a->ConnectPending=FALSE;
+    JwCompleteAllSends(a,NDIS_STATUS_RESET_IN_PROGRESS);
     result.uStatusType=DOT11_STATUS_RESET_CONFIRM;
-    result.ndisStatus=Disconnect(a,DOT11_ASSOC_STATUS_DISASSOCIATED_BY_RESET);
+    if(a->RadioFailed||!a->RadioStarted) {
+        JwDisassociate(a,DOT11_ASSOC_STATUS_DISASSOCIATED_BY_RESET);
+        result.ndisStatus=SoftRecoverRadio(a);
+    } else {
+        result.ndisStatus=Disconnect(a,DOT11_ASSOC_STATUS_DISASSOCIATED_BY_RESET);
+        if(result.ndisStatus!=NDIS_STATUS_SUCCESS)
+            result.ndisStatus=SoftRecoverRadio(a);
+    }
+    if(request.bSetDefaultMIB&&a->RadioStarted&&!a->RadioFailed)wcnss_radio_flush_bss(a->Radio);
+    a->HaveRssi=FALSE;a->LastRssi=0;a->LastReportedQuality=0xFF;
+    InterlockedExchange(&a->CancelOperation,0);
     if(result.ndisStatus==NDIS_STATUS_SUCCESS){
         if(request.bSetDefaultMIB){
             BOOLEAN power=a->NicPower;NDIS_DEVICE_POWER_STATE state=a->PowerState;
             JwResetMib(a);a->NicPower=power;a->PowerState=state;
+            a->Attributes.Phys[0].bSoftwarePhyState=power;
+            a->Attributes.Phys[1].bSoftwarePhyState=power;
         }
         a->Operational=FALSE;
         NdisAcquireSpinLock(&a->Lock);
         a->TxOk=a->TxErrors=a->TxBytes=a->RxOk=a->RxErrors=a->RxNoBuffer=a->RxBytes=0;
         RtlZeroMemory(a->TxPackets,sizeof(a->TxPackets));RtlZeroMemory(a->RxPackets,sizeof(a->RxPackets));
+        RtlZeroMemory(a->TxClassBytes,sizeof(a->TxClassBytes));RtlZeroMemory(a->RxClassBytes,sizeof(a->RxClassBytes));
         NdisReleaseSpinLock(&a->Lock);
     }
+    JwLogf("OID RESET type=%u defMib=%u conn=%u -> disc=0x%08lx",
+        (ULONG)request.dot11ResetType, (ULONG)request.bSetDefaultMIB, (ULONG)a->Connected, (ULONG)result.ndisStatus);
     RtlCopyMemory(r->DATA.METHOD_INFORMATION.InformationBuffer,&result,sizeof(result));
     r->DATA.METHOD_INFORMATION.BytesRead=sizeof(request);r->DATA.METHOD_INFORMATION.BytesWritten=sizeof(result);
     return NDIS_STATUS_SUCCESS;
@@ -682,9 +956,15 @@ static NDIS_STATUS SetOid(JW_ADAPTER *a,PNDIS_OID_REQUEST r)
         }
         else{if(value!=DOT11_CIPHER_ALGO_NONE&&value!=DOT11_CIPHER_ALGO_CCMP)return NDIS_STATUS_NOT_SUPPORTED;if(oid==OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM)a->UnicastCipher=(DOT11_CIPHER_ALGORITHM)value;else a->MulticastCipher=(DOT11_CIPHER_ALGORITHM)value;}return NDIS_STATUS_SUCCESS;
     case OID_DOT11_DESIRED_PHY_LIST:
-        status=SetList(r,1,sizeof(DOT11_PHY_ID_LIST),1,sizeof(ULONG),&count,&items);if(status!=NDIS_STATUS_SUCCESS)return status;
-        if(count!=1)return NDIS_STATUS_INVALID_DATA;RtlCopyMemory(&value,items,4);
-        return value==0||value==DOT11_PHY_ID_ANY?NDIS_STATUS_SUCCESS:NDIS_STATUS_INVALID_DATA;
+        status=SetList(r,1,sizeof(DOT11_PHY_ID_LIST),2,sizeof(ULONG),&count,&items);if(status!=NDIS_STATUS_SUCCESS)return status;
+        if(!count||count>(a->Enable11n?2u:1u))return NDIS_STATUS_INVALID_DATA;
+        for(ULONG i=0;i<count;++i){
+            RtlCopyMemory(&value,items+i*4,4);
+            if(value>(a->Enable11n?1u:0u)&&value!=DOT11_PHY_ID_ANY)return NDIS_STATUS_INVALID_DATA;
+            a->DesiredPhyIds[i]=value;
+        }
+        a->DesiredPhyCount=count;
+        return NDIS_STATUS_SUCCESS;
     case OID_DOT11_CURRENT_OPERATION_MODE:{
         DOT11_CURRENT_OPERATION_MODE p;status=ReadSet(r,&p,sizeof(p));if(status!=NDIS_STATUS_SUCCESS)return status;
         return !p.uReserved&&p.uCurrentOpMode==DOT11_OPERATION_MODE_EXTENSIBLE_STATION?NDIS_STATUS_SUCCESS:NDIS_STATUS_NOT_SUPPORTED;}
@@ -692,7 +972,9 @@ static NDIS_STATUS SetOid(JW_ADAPTER *a,PNDIS_OID_REQUEST r)
         status=ReadSet(r,&value,4);if(status!=NDIS_STATUS_SUCCESS)return status;
         return value==dot11_BSS_type_infrastructure?NDIS_STATUS_SUCCESS:NDIS_STATUS_NOT_SUPPORTED;
     case OID_DOT11_CURRENT_PHY_ID:
-        status=ReadSet(r,&value,4);if(status!=NDIS_STATUS_SUCCESS)return status;return !value?NDIS_STATUS_SUCCESS:NDIS_STATUS_INVALID_DATA;
+        status=ReadSet(r,&value,4);if(status!=NDIS_STATUS_SUCCESS)return status;
+        if(value>(a->Enable11n?1u:0u))return NDIS_STATUS_INVALID_DATA;
+        a->CurrentPhyId=value;return NDIS_STATUS_SUCCESS;
     case OID_DOT11_AUTO_CONFIG_ENABLED:
         status=ReadSet(r,&value,4);if(status!=NDIS_STATUS_SUCCESS)return status;
         if(value!=3)return NDIS_STATUS_NOT_SUPPORTED;a->AutoConfig=value;return NDIS_STATUS_SUCCESS;
@@ -711,18 +993,52 @@ static NDIS_STATUS SetOid(JW_ADAPTER *a,PNDIS_OID_REQUEST r)
         else if(oid==OID_DOT11_MEDIA_STREAMING_ENABLED)a->MediaStreaming=flag;
         else if(oid==OID_DOT11_HIDDEN_NETWORK_ENABLED){if(flag)return NDIS_STATUS_NOT_SUPPORTED;a->HiddenNetwork=FALSE;}
         else if(oid==OID_DOT11_NIC_POWER_STATE){
-            if(flag==a->NicPower)return NDIS_STATUS_SUCCESS;
-            if(flag&&a->PowerState!=NdisDeviceStateD0)return NDIS_STATUS_INVALID_STATE;
-            status=flag?StartRadio(a):StopRadio(a);
-            if(status!=NDIS_STATUS_SUCCESS)return status;
-            a->NicPower=flag;PhyState(a);
+            BOOLEAN prev=a->NicPower;
+            if(flag==a->NicPower){
+                JwLogf("OID NIC_POWER_STATE %u->%u (noop)", (ULONG)prev, (ULONG)flag);
+                return NDIS_STATUS_SUCCESS;
+            }
+            if(flag&&a->PowerState!=NdisDeviceStateD0){
+                ULONG curD=(a->PowerState>=NdisDeviceStateD0)?(ULONG)(a->PowerState-NdisDeviceStateD0):99u;
+                JwLogf("OID NIC_POWER_STATE %u->%u REJECT pwr=D%u", (ULONG)prev, (ULONG)flag, curD);
+                return NDIS_STATUS_INVALID_STATE;
+            }
+            if(!flag){
+                /* Software radio off: keep HAL/SMD/DXE alive so toggling back
+                 * on resumes scanning and auto-reconnect immediately. */
+                a->ScanPending=FALSE;a->ConnectPending=FALSE;
+                JwCompleteAllSends(a,NDIS_STATUS_LOW_POWER_STATE);
+                if(a->Connected)Disconnect(a,DOT11_ASSOC_STATUS_RADIO_OFF);
+                if(a->RadioStarted&&!a->RadioFailed)wcnss_radio_flush_bss(a->Radio);
+                a->NicPower=FALSE;
+                a->Attributes.Phys[0].bSoftwarePhyState=FALSE;
+                a->Attributes.Phys[1].bSoftwarePhyState=FALSE;
+                a->HaveRssi=FALSE;a->LastRssi=0;a->LastReportedQuality=0xFF;
+                PhyState(a);
+                JwLogf("OID NIC_POWER_STATE %u->0 OK", (ULONG)prev);
+            } else {
+                if(!a->RadioStarted||a->RadioFailed){
+                    status=SoftRecoverRadio(a);
+                    JwLogf("OID NIC_POWER_STATE %u->1 SoftRecover=0x%08lx", (ULONG)prev, (ULONG)status);
+                    if(status!=NDIS_STATUS_SUCCESS)return status;
+                }
+                InterlockedExchange(&a->CancelOperation,0);
+                wcnss_radio_flush_bss(a->Radio);
+                a->NicPower=TRUE;
+                a->Attributes.Phys[0].bSoftwarePhyState=TRUE;
+                a->Attributes.Phys[1].bSoftwarePhyState=TRUE;
+                PhyState(a);
+                JwLogf("OID NIC_POWER_STATE %u->1 OK", (ULONG)prev);
+            }
         }
         else if(flag)return NDIS_STATUS_NOT_SUPPORTED;
         return NDIS_STATUS_SUCCESS;
     case OID_DOT11_QOS_PARAMS:{
         DOT11_QOS_PARAMS p;status=ReadSet(r,&p,sizeof(p));if(status!=NDIS_STATUS_SUCCESS)return status;
         if(!Object(&p.Header,1,sizeof(p)))return NDIS_STATUS_INVALID_DATA;
-        return !p.ucEnabledQoSProtocolFlags?NDIS_STATUS_SUCCESS:NDIS_STATUS_NOT_SUPPORTED;}
+        if(p.ucEnabledQoSProtocolFlags&~(UCHAR)DOT11_QOS_PROTOCOL_FLAG_WMM)return NDIS_STATUS_NOT_SUPPORTED;
+        a->EnabledQosFlags=p.ucEnabledQoSProtocolFlags;
+        return NDIS_STATUS_SUCCESS;}
     case OID_DOT11_ASSOCIATION_PARAMS:{
         DOT11_ASSOCIATION_PARAMS p;status=ReadSet(r,&p,sizeof(p));if(status!=NDIS_STATUS_SUCCESS)return status;
         if(a->Connected)return NDIS_STATUS_INVALID_STATE;
@@ -736,14 +1052,31 @@ static NDIS_STATUS SetOid(JW_ADAPTER *a,PNDIS_OID_REQUEST r)
         status=ReadSet(r,&value,4);if(status!=NDIS_STATUS_SUCCESS)return status;
         if(value<NdisDeviceStateD0||value>NdisDeviceStateD3)return NDIS_STATUS_INVALID_DATA;
         if(value==NdisDeviceStateD0){
-            status=a->NicPower?StartRadio(a):NDIS_STATUS_SUCCESS;
-            if(status==NDIS_STATUS_SUCCESS)a->PowerState=NdisDeviceStateD0;
+            ULONG prevD=(a->PowerState>=NdisDeviceStateD0)?(ULONG)(a->PowerState-NdisDeviceStateD0):99u;
+            InterlockedExchange(&a->CancelOperation,0);
+            status=(!a->RadioStarted||a->RadioFailed)?SoftRecoverRadio(a):NDIS_STATUS_SUCCESS;
+            a->PowerState=NdisDeviceStateD0;
+            JwLogSetEnabled(TRUE);
+            JwLogf("OID PNP_SET_POWER D%u->D0 started=%u failed=%ld nic=%u -> 0x%08lx",
+                prevD, (ULONG)a->RadioStarted, a->RadioFailed, (ULONG)a->NicPower, (ULONG)status);
             return status;
         }
-        /* UEFI retains PAS/RPM votes. Resume may reopen the clean HAL
-         * session only if firmware survived and every stop was verified. */
-        status=StopRadio(a);if(status==NDIS_STATUS_SUCCESS)a->PowerState=(NDIS_DEVICE_POWER_STATE)value;
-        return status;
+        /* Keep HAL/SMD/DXE alive across D1-D3 so Event 10317 cannot happen
+         * on D3->D0 resume and shutdown remains clean. Do NOT disable the
+         * global logger here (only JwShutdown disables it) so runtime D3 or
+         * PnP restarts never mute wifi_drv.log. Cap disconnect at 150 ms. */
+        {
+            a->ScanPending=FALSE;a->ConnectPending=FALSE;
+            JwCompleteAllSends(a,NDIS_STATUS_LOW_POWER_STATE);
+            if(a->Connected){
+                int drc=wcnss_radio_disconnect_budget(a->Radio,3,150);
+                JwDisassociate(a,DOT11_ASSOC_STATUS_RADIO_OFF);
+                if(drc==RADIO_RESET_REQUIRED||drc==RADIO_IO)InterlockedExchange(&a->RadioFailed,1);
+            }
+            if(a->RadioStarted&&!a->RadioFailed)wcnss_radio_flush_bss(a->Radio);
+            a->PowerState=(NDIS_DEVICE_POWER_STATE)value;
+            return NDIS_STATUS_SUCCESS;
+        }
     default:return NDIS_STATUS_NOT_SUPPORTED;
     }
 }

@@ -23,7 +23,11 @@ enum wcnss_prima_message {
     WCNSS_PRIMA_SET_STA_KEY = 26,
     WCNSS_PRIMA_REMOVE_BSS_KEY = 28,
     WCNSS_PRIMA_REMOVE_STA_KEY = 30,
+    WCNSS_PRIMA_ADD_BA = 38,
+    WCNSS_PRIMA_DEL_BA = 40,
     WCNSS_PRIMA_LINK_STATE = 44,
+    WCNSS_PRIMA_GET_STATS = 46,
+    WCNSS_PRIMA_ADD_BA_SESSION = 57,
     WCNSS_PRIMA_ADD_SELF = 125,
     WCNSS_PRIMA_DELETE_SELF = 127
 };
@@ -115,6 +119,17 @@ size_t wcnss_prima_set_ccmp(uint8_t *, size_t, enum wcnss_prima_profile,
                            const uint8_t key[16], const uint8_t rsc[16]);
 size_t wcnss_prima_remove_ccmp(uint8_t *, size_t, enum wcnss_prima_profile,
                               int pairwise, uint8_t index, uint8_t key_id);
+size_t wcnss_prima_add_ba_session(uint8_t *out, size_t cap, enum wcnss_prima_profile profile,
+                                  uint16_t sta_index, const uint8_t mac[6],
+                                  uint8_t dialog_token, uint8_t tid, uint8_t policy,
+                                  uint16_t buffer_size, uint16_t timeout,
+                                  uint16_t ssn, uint8_t direction);
+size_t wcnss_prima_add_ba(uint8_t *out, size_t cap, enum wcnss_prima_profile profile,
+                          uint8_t session_id, uint8_t win_size);
+size_t wcnss_prima_del_ba(uint8_t *out, size_t cap, enum wcnss_prima_profile profile,
+                          uint16_t sta_index, uint8_t tid, uint8_t direction);
+size_t wcnss_prima_get_stats(uint8_t *out, size_t cap, enum wcnss_prima_profile profile,
+                             uint32_t sta_index, uint32_t stats_mask);
 void wcnss_prima_wipe(void *, size_t);
 
 struct wcnss_prima_sta_result {
@@ -135,6 +150,9 @@ struct wcnss_prima_response {
     struct wcnss_prima_bss_result bss;
     uint8_t self_mac[6];
     int8_t tx_mgmt_power;
+    uint8_t ba_session_id, ba_win_size, ba_buffer_size, ba_tid, ba_dialog_token;
+    uint16_t ba_ssn;
+    uint32_t stats_mask, stats_max_pwr, stats_tx_rate, stats_mcs_index, stats_tx_rate_flags;
 };
 /* Request type is supplied by the transaction owner, not inferred from an
  * unsolicited frame. SMD_OK means valid packet; inspect status fields too.

@@ -278,6 +278,56 @@ size_t wcnss_prima_remove_ccmp(uint8_t *out, size_t cap,
     return n;
 }
 
+size_t wcnss_prima_add_ba_session(uint8_t *out, size_t cap, enum wcnss_prima_profile profile,
+                                  uint16_t sta_index, const uint8_t mac[6],
+                                  uint8_t dialog_token, uint8_t tid, uint8_t policy,
+                                  uint16_t buffer_size, uint16_t timeout,
+                                  uint16_t ssn, uint8_t direction)
+{
+    if (!mac || tid > 15u || policy > 1u || direction > 1u ||
+        !prepare(out, cap, profile, WCNSS_PRIMA_ADD_BA_SESSION, 26))
+        return 0;
+    put16(out + 8, sta_index);
+    copy(out + 10, mac, 6);
+    out[16] = dialog_token;
+    out[17] = tid;
+    out[18] = policy;
+    put16(out + 19, buffer_size);
+    put16(out + 21, timeout);
+    put16(out + 23, ssn);
+    out[25] = direction;
+    return 26;
+}
+size_t wcnss_prima_add_ba(uint8_t *out, size_t cap, enum wcnss_prima_profile profile,
+                          uint8_t session_id, uint8_t win_size)
+{
+    if (!win_size || !prepare(out, cap, profile, WCNSS_PRIMA_ADD_BA, 10))
+        return 0;
+    out[8] = session_id;
+    out[9] = win_size;
+    return 10;
+}
+size_t wcnss_prima_del_ba(uint8_t *out, size_t cap, enum wcnss_prima_profile profile,
+                          uint16_t sta_index, uint8_t tid, uint8_t direction)
+{
+    if (tid > 15u || direction > 1u ||
+        !prepare(out, cap, profile, WCNSS_PRIMA_DEL_BA, 12))
+        return 0;
+    put16(out + 8, sta_index);
+    out[10] = tid;
+    out[11] = direction;
+    return 12;
+}
+size_t wcnss_prima_get_stats(uint8_t *out, size_t cap, enum wcnss_prima_profile profile,
+                             uint32_t sta_index, uint32_t stats_mask)
+{
+    if (!prepare(out, cap, profile, WCNSS_PRIMA_GET_STATS, 16))
+        return 0;
+    put32(out + 8, sta_index);
+    put32(out + 12, stats_mask);
+    return 16;
+}
+
 static void parse_sta(const uint8_t *p, struct wcnss_prima_sta_result *r)
 {
     r->status = get32(p); r->station_index = p[4]; r->bss_index = p[5];
@@ -312,9 +362,18 @@ int wcnss_prima_parse_response(const uint8_t *p, size_t n,
     case WCNSS_PRIMA_SET_STA_KEY:
     case WCNSS_PRIMA_REMOVE_BSS_KEY:
     case WCNSS_PRIMA_REMOVE_STA_KEY: expected = 12; break;
+    case WCNSS_PRIMA_ADD_BA_SESSION: expected = 20; break;
+    case WCNSS_PRIMA_ADD_BA:
+    case WCNSS_PRIMA_DEL_BA: expected = 12; break;
+    case WCNSS_PRIMA_GET_STATS: expected = 24; break;
     default: return SMD_BAD;
     }
-    if (!p || !out || n != expected || get16(p) != (unsigned)request + 1u ||
+    int is_varlen = (request == WCNSS_PRIMA_ADD_BA_SESSION ||
+                     request == WCNSS_PRIMA_ADD_BA ||
+                     request == WCNSS_PRIMA_DEL_BA ||
+                     request == WCNSS_PRIMA_GET_STATS);
+    if (!p || !out || (is_varlen ? (n < expected) : (n != expected)) ||
+        get16(p) != (unsigned)request + 1u ||
         get16(p + 2) != 0 || get32(p + 4) != n) return SMD_BAD;
     struct wcnss_prima_response r;
     zero((uint8_t *)&r, sizeof(r));
@@ -333,6 +392,26 @@ int wcnss_prima_parse_response(const uint8_t *p, size_t n,
     case WCNSS_PRIMA_DELETE_STA: r.station.station_index = p[12]; break;
     case WCNSS_PRIMA_DELETE_BSS: r.bss.bss_index = p[12]; break;
     case WCNSS_PRIMA_JOIN: r.tx_mgmt_power = (int8_t)p[12]; break;
+    case WCNSS_PRIMA_ADD_BA_SESSION:
+        r.ba_dialog_token = p[12];
+        r.ba_tid = p[13];
+        r.ba_buffer_size = p[14];
+        r.ba_session_id = p[15];
+        r.ba_win_size = p[16];
+        r.ba_ssn = get16(p + 18);
+        break;
+    case WCNSS_PRIMA_ADD_BA:
+        r.ba_dialog_token = (n >= 13) ? p[12] : 0;
+        break;
+    case WCNSS_PRIMA_GET_STATS:
+        r.stats_mask = get32(p + 16);
+        if ((r.stats_mask & 2u) && n >= 56u) {
+            r.stats_max_pwr = get32(p + 36);
+            r.stats_tx_rate = get32(p + 44);
+            r.stats_mcs_index = get32(p + 48);
+            r.stats_tx_rate_flags = get32(p + 52);
+        }
+        break;
     default: break;
     }
     *out = r;

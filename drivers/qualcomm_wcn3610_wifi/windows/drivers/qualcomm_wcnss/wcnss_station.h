@@ -17,6 +17,10 @@ enum wcnss_station_phase {
 struct wcnss_station_profile {
     uint8_t mac[6], bssid[6], ssid[32], ssid_length, channel;
     uint8_t rates[12], rate_count, dtim_period, erp_protection;
+    uint8_t ht_enabled, wmm_enabled, short_gi20, ap_mcs0;
+    uint8_t ampdu_enabled, ap_max_ampdu, ap_ampdu_density;
+    uint8_t ht_op_mode, ht_nongreenfield, ht_obss_prot, ht_dual_cts;
+    uint8_t edca_valid, edca[4][4];
     uint16_t capability, beacon_interval, listen_interval;
     enum wcnss_radio_auth auth;
 };

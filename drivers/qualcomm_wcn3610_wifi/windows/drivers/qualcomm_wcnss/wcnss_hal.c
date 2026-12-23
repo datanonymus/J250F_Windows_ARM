@@ -159,8 +159,9 @@ int wcnss_hal_poll_start(struct wcnss_hal_session *session)
     return result;
 }
 
-size_t wcnss_hal_scan_request(uint8_t *out, size_t capacity,
-                              enum wcnss_hal_scan_step step, uint8_t channel)
+size_t wcnss_hal_scan_request_ex(uint8_t *out, size_t capacity,
+                                 enum wcnss_hal_scan_step step,
+                                 uint8_t channel, uint8_t bss_index)
 {
     size_t size;
     switch (step) {
@@ -183,10 +184,28 @@ size_t wcnss_hal_scan_request(uint8_t *out, size_t capacity,
         out[8] = channel;
     else {
         write32(out + 8, 2); /* eHAL_SYS_MODE_SCAN */
-        if (step == WCNSS_HAL_SCAN_FINISH)
-            out[12] = channel;
+        if (step == WCNSS_HAL_SCAN_INIT && bss_index != 255) {
+            out[18] = 1;         /* notify active BSS */
+            out[19] = 2;         /* frame_type: Data Null */
+            out[45] = bss_index; /* scan_entry.bss_index[0] */
+            out[47] = 1;         /* scan_entry.active_bss_count */
+        } else if (step == WCNSS_HAL_SCAN_FINISH) {
+            out[12] = channel;   /* oper_channel */
+            if (bss_index != 255) {
+                out[23] = 1;         /* notify active BSS */
+                out[24] = 2;         /* frame_type: Data Null */
+                out[50] = bss_index; /* scan_entry.bss_index[0] */
+                out[52] = 1;         /* scan_entry.active_bss_count */
+            }
+        }
     }
     return size;
+}
+
+size_t wcnss_hal_scan_request(uint8_t *out, size_t capacity,
+                              enum wcnss_hal_scan_step step, uint8_t channel)
+{
+    return wcnss_hal_scan_request_ex(out, capacity, step, channel, 255);
 }
 
 int wcnss_hal_scan_response(const uint8_t *packet, size_t length,

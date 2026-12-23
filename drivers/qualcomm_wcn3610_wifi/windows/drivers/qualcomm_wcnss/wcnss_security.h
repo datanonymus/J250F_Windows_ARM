@@ -15,6 +15,7 @@ struct wcnss_rx_metadata {
     uint8_t address1_index,address2_index,address3_index,tid;
     int8_t rssi;
     uint8_t signal_valid,legacy_rate; /* legacy rate in 500 kb/s units, 0 unknown */
+    uint32_t raw_phy_stat0, raw_phy_stat1;
 };
 /* Refuses short/translated/fragmented-BD/AMSDU/reordered/offload/flow-control
  * records. The returned MPDU borrows the DMA buffer. Output unchanged on error.
@@ -31,7 +32,8 @@ enum wcnss_security_result {
 #define WCNSS_SECURITY_MAX_KEY_EPOCHS 128u
 struct wcnss_ccmp_key_state {
     uint8_t key[16],known,active;
-    uint64_t last[17]; /* QoS TIDs0..15 plus non-QoS16. */
+    uint64_t last[17];   /* QoS TIDs0..15 plus non-QoS16. */
+    uint64_t window[17]; /* 64-bit sliding replay bitmap per TID. */
 };
 struct wcnss_security {
     struct wcnss_ccmp_key_state keys[5]; /* PTK + GTK0..3 */

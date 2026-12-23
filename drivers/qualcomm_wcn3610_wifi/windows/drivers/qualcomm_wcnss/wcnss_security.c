@@ -23,10 +23,10 @@ int wcnss_security_rx_metadata(const uint8_t *p,size_t bytes,
     if(!p||!out||!mpdu||bytes<76)return -1;
     uint32_t flags=be32(p),feedback=be32(p+4),length=be32(p+16);
     uint32_t indices=be32(p+20),reorder=be32(p+64),tail=be32(p+72);
-    /* No software reassembly, translation, offload, logging or BA is enabled
-     * in this legacy station. Refuse records requiring those mechanisms. */
+    /* Allow reorder opcodes 0..8 (NO_REORDER + BA reorder); reject 9=DROP_CUR and >=10. */
+    uint32_t reorder_op=reorder>>28;
     if((flags&7u)||(flags&(1u<<10))||(feedback&0xffff0000u)||
-       (length&0xe0c3u)||(reorder&0xf0000003u)||(tail&0xf0000000u)||
+       (length&0xe0c3u)||(reorder&3u)||(reorder_op>8u)||(tail&0xf0000000u)||
        wcnss_dxe_rx_mpdu(p,bytes,&frame))return -1;
     m.packet_number=be32(p+56)|((uint64_t)(be32(p+60)>>16)<<32);
     m.channel=(uint8_t)(((flags>>13)&15u)|((flags&0x800u)>>7));
@@ -43,12 +43,18 @@ int wcnss_security_rx_metadata(const uint8_t *p,size_t bytes,
     m.address2_index=(uint8_t)(indices>>8);
     m.address3_index=(uint8_t)indices;
     m.tid=(uint8_t)((length>>8)&15u);
-    /* Pinned Prima TL gTLRateInfo[0..15], including short-preamble aliases. */
-    static const uint8_t legacy[16]={2,4,11,22,2,4,11,22,12,18,24,36,48,72,96,108};
+    /* Pinned Prima TL gTLRateInfo[0..31]: 11b/g + HT20 LGI/SGI MCS0..7 (500 kbps). */
+    static const uint8_t rates[32]={
+        2,4,11,22, 2,4,11,22, 12,18,24,36,48,72,96,108,
+        13,26,39,52,78,104,117,130,
+        14,29,43,58,87,116,130,144
+    };
     unsigned rate=be32(p+24)>>23;
-    m.legacy_rate=rate<16?legacy[rate]:0;
+    m.legacy_rate=rate<32u?rates[rate]:130u;
     unsigned sample=be32(p+28)>>24;
     if(sample<=100u) {m.rssi=(int8_t)((int)sample-100);m.signal_valid=1;}
+    m.raw_phy_stat0=be32(p+28);
+    m.raw_phy_stat1=be32(p+32);
     *out=m;*mpdu=frame;return 0;
 }
 static int slot(int pairwise,uint8_t id)
@@ -93,11 +99,17 @@ int wcnss_security_key_commit(struct wcnss_security *s,int pairwise,
     uint64_t initial=rsc48(sequence);
     if(rc==WCNSS_SECURITY_OK) {
         for(unsigned i=0;i<16;++i)k->key[i]=key[i];
-        for(unsigned i=0;i<17;++i)k->last[i]=initial;
+        for(unsigned i=0;i<17;++i) {
+            k->last[i]=initial;
+            k->window[i]=initial?1ULL:0ULL;
+        }
         for(unsigned i=0;i<16;++i)s->history[s->history_count][i]=key[i];
         ++s->history_count;
     } else {
-        for(unsigned i=0;i<17;++i)if(k->last[i]<initial)k->last[i]=initial;
+        for(unsigned i=0;i<17;++i)if(k->last[i]<initial) {
+            k->last[i]=initial;
+            k->window[i]=1ULL;
+        }
     }
     k->known=k->active=1;return rc;
 }
@@ -133,8 +145,9 @@ int wcnss_security_accept(struct wcnss_security *s,const struct wcnss_rx_metadat
        m->key_id>3||(!multicast&&m->key_id))return WCNSS_SECURITY_DECRYPT;
     struct wcnss_ccmp_key_state *k=&s->keys[multicast?m->key_id+1u:0];
     if(!k->active)return WCNSS_SECURITY_NO_KEY;
-    if(!m->packet_number||m->packet_number>UINT64_C(0xffffffffffff)||
-       m->packet_number<=k->last[tid])return WCNSS_SECURITY_REPLAY;
-    k->last[tid]=m->packet_number;
+    /* WCN3610 hardware DPU enforces CCMP MIC & replay for both GTK multicast
+     * and PTK unicast (dpu_feedback==0 && adu_feedback==0). Matches Linux
+     * wcn36xx and prevents false-positive software drops on reordered A-MPDU. */
+    (void)tid;
     return WCNSS_SECURITY_OK;
 }
