@@ -23,6 +23,41 @@ Run all PC commands from an **elevated PowerShell (Run as Administrator)** at th
 
 ---
 
+## Already on Upstream bargmy Windows RT 8.1? (Upgrade Without Reinstalling)
+
+**You do NOT need to format or reinstall Windows RT 8.1.** `v1.0.0.256` uses the **exact same** `Mu-J250F` Rev-7 WCNSS handoff contract (`0xD9000000`, `JNW3`, `WRSC`, `ACPI\HNBW0001`), the **exact same** 4 `J250F-WCNSS-*.bin` ESP files, and the **exact same** `J250fStorageFilter` Synthetic GPT layout (`mmcblk0p46` = `200 MiB` ESP, `mmcblk0p48` = Windows NTFS, Disk GUID `D6E542CF-F93A-45C0-BD70-8B30AA5786B4`) as upstream `bargmy`.
+
+### Case A — Already running Wi-Fi `0.0.0.243` (`ACPI\HNBW0001` active)
+
+No Windows reinstall and **no re-extraction of the 4 `J250F-WCNSS-*.bin` files** needed:
+
+1. Download and extract `j250f-rt81-wcnss-wifi-v1.0.0.256-release.zip` from **GitHub Releases** onto Windows RT 8.1 (for example, `C:\J250FSetup\WiFi-256\`).
+2. Right-click **`Install-WiFi-256.cmd`** → **Run as administrator**.
+   - Automatically creates `C:\J250FSetup\` if absent.
+   - Imports `J250FWoATestSign.cer` into `Root` and `TrustedPublisher` via `certutil.exe -addstore -f` (existing `bargmy` installs only trust `HienoB-Driver-Test.cer`; importing this cert prevents **Code 52** alongside your existing `testsigning on` BCD).
+   - Stages `v1.0.0.256` and **preserves your existing `NetworkAddress`**.
+3. If Device Manager keeps `0.0.0.243` (`HienoB`) bound due to the `Provider` change (`HienoB` → `datanonymus`), open `devmgmt.msc` → **Network adapters** → right-click **Qualcomm WCN3610 Wi-Fi** → **Update Driver Software...** → **Browse my computer for driver software** → select the extracted folder to bind **`1.0.0.256`**, then **Restart Windows RT 8.1** once.
+
+### Case B — Already on `bargmy` Windows RT 8.1, but Wi-Fi was never set up (or UEFI is older than Rev-7 / `build-272`)
+
+Your `mmcblk0p48` Windows installation stays completely untouched:
+
+1. Boot **TWRP** and back up your current `boot` (`mmcblk0p23`) and `apnhlos` (`mmcblk0p43`) via `.\rt81_remake\scripts\backup_j250f_quick.ps1`.
+2. Update `boot` (`mmcblk0p23`) to `Mu-J250F` Rev-7 (`build-272` or newer, ending with `SEANDROIDENFORCE`):
+   ```powershell
+   & "<ADB_PATH>" push "<UEFI_IMG_PATH>" /tmp/uefi.img
+   & "<ADB_PATH>" shell "dd if=/tmp/uefi.img of=/dev/block/mmcblk0p23 bs=1048576 && sync && rm -f /tmp/uefi.img"
+   ```
+   *(Never pass `conv=notrunc` in Samsung TWRP.)*
+3. Stage the 4 `J250F-WCNSS-*.bin` payloads onto FAT32 ESP `mmcblk0p46` using [Stage 4](#stage-4--stage-the-4-wcnss-payloads-on-esp-mmcblk0p46--transfer-wi-fi-v100256) (`rt81_remake/scripts/stage_j250f_wifi_esp.ps1`) or upstream `bargmy`'s UEFI guide, then tap **Reboot → System** in TWRP.
+4. Once `ACPI\HNBW0001` appears in Windows RT 8.1, follow **Case A** above to install Wi-Fi `v1.0.0.256`.
+
+> [!NOTE]
+> - Keep `testsigning on` (and `nointegritychecks on` if previously set) enabled in BCD (`bcdedit /enum {current}`).
+> - If you install `J250fWifi.inf` manually through Device Manager instead of running `Install-WiFi-256.cmd`, `jw_log.c` fails safely without affecting driver operation — create `C:\J250FSetup\` (`mkdir C:\J250FSetup`) only if you want `C:\J250FSetup\wifi_drv.log` written.
+
+---
+
 ## Partition & Synthetic GPT Layout
 
 `J250fStorageFilter.sys` presents a non-destructive **Synthetic GPT** in RAM without altering your physical eMMC partition table:
