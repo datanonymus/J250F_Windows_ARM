@@ -20,7 +20,10 @@ wlan_mac.bin
 *.vhdx
 reference/
 tools/wdk_arm64/
+tools/llvm-mingw/
+tools/rt81_arm32_sdk/
 tools/
+staging/
 
 # Signing keys & certificates (generate your own with scripts/new_test_cert.ps1)
 *.pfx
