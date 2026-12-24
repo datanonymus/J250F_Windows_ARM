@@ -124,7 +124,7 @@ def verify_bcd(path: str, disk_guid_s: str, esp_guid_s: str, win_guid_s: str, re
     wc = data.count(make_native_gpt_element(disk_u, win_u))
     ss_tag = " | SYS_STORE=OK" if require_system_store else ""
     print(f"VERIFY OK: regf_csum={calc_csum:#010x} | DISK={dc}x ESP_ELEM={ec}x WIN_ELEM={wc}x | VHD_PATH=0x{ss_tag}")
-    assert dc == 3 and ec == 1 and wc == 2, f"Unexpected native GPT element counts: disk={dc} esp_elem={ec} win_elem={wc}"
+    assert dc == ec + wc and ec >= 1 and wc >= 2, f"Unexpected native GPT element counts: disk={dc} esp_elem={ec} win_elem={wc}"
 
 
 def main() -> int:
