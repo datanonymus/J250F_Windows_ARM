@@ -25,3 +25,10 @@ ARM32 based Windows drivers for Samsung Galaxy J2 Pro 2018 ( Booted windows thro
 - PHYSICAL BUTTONS = WORKING
 - [Qualcomm Adreno 308 GPU](drivers/qualcomm_adreno_308/) = **INCOMPLETE. Hardware acceleration does not work yet.**
 - other drivers are not implemented yet
+
+## Credits & Acknowledgments
+
+- **[bargmy](https://github.com/bargmy)** — `J250_Windows_Drivers` (WCN3610 Wi-Fi driver foundation) and MSM8917 UEFI / PIL reference (`kernel_samsung_msm8917_UEFI`).
+- **[Project Silicium / Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium)** — UEFI framework and MSM8917 ACPI templates.
+- **[dattvo](https://github.com/dattvo)** — Because he lent me his Antigravity account while mine had run out of usage quota.
+- **AI Agent Collaboration** — Developed transparently with AI coding agent assistance for cross-compilation debugging, disassembly verification, PE/COFF binary auditing, and documentation.
